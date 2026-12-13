@@ -1,0 +1,5 @@
+date	field	objective	dft	merkle_hash	log_trace_len	permutations	prove_s	us_per_perm	proven_bits	conjectured_bits
+2026-12-13	mersenne-31	keccak-f-permutations	default	poseidon-2	14	682	1.880	2756.6	59	100
+2026-12-13	mersenne-31	poseidon-2-permutations	default	poseidon-2	11	16384	0.332	20.3	59	100
+2026-12-13	baby-bear	keccak-f-permutations	radix-2-dit-parallel	poseidon-2	14	682	2.190	3211.1	59	100
+2026-12-13	baby-bear	poseidon-2-permutations	radix-2-dit-parallel	poseidon-2	11	16384	0.347	21.2	59	100

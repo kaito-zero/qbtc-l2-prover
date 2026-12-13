@@ -1,0 +1,18 @@
+Proving 2^14 native Poseidon2 permutations
+[1;32mINFO    [0m generate vectorized Poseidon2 trace [ 15.7ms | 100.00% ]
+[1;32mINFO    [0m prove [ 347ms | 0.00% / 100.00% ]
+[1;32mINFO    [0m ┕━ prove_with_preprocessed [ 347ms | 28.04% / 100.00% ]
+[1;32mINFO    [0m    ┝━ commit to trace data [ 195ms | 56.09% ]
+[1;32mINFO    [0m    ┝━ commit to quotient poly chunks [ 3.68ms | 1.06% ]
+[1;32mINFO    [0m    ┕━ open [ 51.5ms | 11.85% / 14.82% ]
+[1;32mINFO    [0m       ┝━ compute_inverse_denominators [ 241µs | 0.07% ]
+[1;32mINFO    [0m       ┕━ FRI prover [ 10.0ms | 2.56% / 2.89% ]
+[1;32mINFO    [0m          ┝━ commit phase [ 825µs | 0.24% ]
+[1;32mINFO    [0m          ┕━ query phase [ 323µs | 0.09% ]
+Proof size: 977721 bytes
+[1;32mINFO    [0m verify [ 137ms | 0.01% / 100.00% ]
+[1;32mINFO    [0m ┕━ verify_with_preprocessed [ 137ms | 99.99% ]
+Proven security: 59 bits (UDR: 52, LDR: 59)
+Conjectured security: 100 bits
+Legacy security (historical, not a bound): 103 bits
+Proof Verified Successfully

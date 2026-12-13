@@ -1,0 +1,18 @@
+Proving 682 Keccak-F permutations
+[1;32mINFO    [0m generate Keccak trace [ 40.2ms | 100.00% ]
+[1;32mINFO    [0m prove [ 2.19s | 0.00% / 100.00% ]
+[1;32mINFO    [0m ┕━ prove_with_preprocessed [ 2.19s | 12.17% / 100.00% ]
+[1;32mINFO    [0m    ┝━ commit to trace data [ 1.68s | 76.65% ]
+[1;32mINFO    [0m    ┝━ commit to quotient poly chunks [ 23.3ms | 1.06% ]
+[1;32mINFO    [0m    ┕━ open [ 222ms | 9.07% / 10.12% ]
+[1;32mINFO    [0m       ┝━ compute_inverse_denominators [ 1.53ms | 0.07% ]
+[1;32mINFO    [0m       ┕━ FRI prover [ 21.5ms | 0.84% / 0.98% ]
+[1;32mINFO    [0m          ┝━ commit phase [ 2.42ms | 0.11% ]
+[1;32mINFO    [0m          ┕━ query phase [ 635µs | 0.03% ]
+Proof size: 1112356 bytes
+[1;32mINFO    [0m verify [ 39.8ms | 0.03% / 100.00% ]
+[1;32mINFO    [0m ┕━ verify_with_preprocessed [ 39.8ms | 99.97% ]
+Proven security: 59 bits (UDR: 52, LDR: 59)
+Conjectured security: 100 bits
+Legacy security (historical, not a bound): 103 bits
+Proof Verified Successfully
