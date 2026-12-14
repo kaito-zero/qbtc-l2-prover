@@ -71,6 +71,42 @@ struct Args {
     /// Print a header row before the result.
     #[arg(long)]
     header: bool,
+    /// FRI blowup as a power of two. Larger means a bigger evaluation domain,
+    /// so slower proving, but fewer queries are needed for the same soundness.
+    #[arg(long, default_value_t = 1)]
+    log_blowup: usize,
+    /// FRI query count.
+    #[arg(long, default_value_t = 100)]
+    num_queries: usize,
+    /// Grinding bits before the query phase.
+    #[arg(long, default_value_t = 16)]
+    query_pow_bits: usize,
+}
+
+/// FRI parameters, exposed because they are the knob that trades proving time
+/// against proof size. Soundness in the query phase goes roughly as
+/// `num_queries * log_blowup`, so holding that product fixed while raising the
+/// blowup is the way to shrink a proof without weakening it.
+#[derive(Copy, Clone, Debug)]
+struct FriOpts {
+    log_blowup: usize,
+    num_queries: usize,
+    query_pow_bits: usize,
+}
+
+impl FriOpts {
+    fn build<M>(&self, mmcs: M) -> FriParameters<M> {
+        FriParameters {
+            log_blowup: self.log_blowup,
+            log_final_poly_len: 0,
+            max_log_arity: 1,
+            num_queries: self.num_queries,
+            batch_proof_of_work_bits: 0,
+            commit_proof_of_work_bits: 0,
+            query_proof_of_work_bits: self.query_pow_bits,
+            mmcs,
+        }
+    }
 }
 
 /// What one run produced.
@@ -89,7 +125,7 @@ fn permutations_for(log_trace_length: usize) -> usize {
 }
 
 /// Two-adic fields with a Poseidon2 Merkle tree, width 8 (Goldilocks).
-fn goldilocks_poseidon2(log_len: usize) -> Run {
+fn goldilocks_poseidon2(log_len: usize, fri: FriOpts) -> Run {
     use p3_goldilocks::{Goldilocks, Poseidon2Goldilocks};
 
     type Val = Goldilocks;
@@ -110,7 +146,7 @@ fn goldilocks_poseidon2(log_len: usize) -> Run {
 
     let val_mmcs = ValMmcs::new(MyHash::new(perm.clone()), MyCompress::new(perm.clone()), 0);
     let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
-    let fri_params = FriParameters::new_benchmark(challenge_mmcs);
+    let fri_params = fri.build(challenge_mmcs);
     let log_blowup = fri_params.log_blowup;
 
     let n = permutations_for(log_len);
@@ -135,7 +171,7 @@ fn goldilocks_poseidon2(log_len: usize) -> Run {
 
 /// Goldilocks with a BLAKE3 Merkle tree. BLAKE3 is a byte hash, so the field
 /// elements are serialised into it and the challenger works over bytes.
-fn goldilocks_blake3(log_len: usize) -> Run {
+fn goldilocks_blake3(log_len: usize, fri: FriOpts) -> Run {
     use p3_blake3::Blake3;
     use p3_goldilocks::Goldilocks;
 
@@ -151,7 +187,7 @@ fn goldilocks_blake3(log_len: usize) -> Run {
 
     let val_mmcs = ValMmcs::new(FieldHash::new(Blake3 {}), MyCompress::new(Blake3 {}), 3);
     let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
-    let fri_params = FriParameters::new_benchmark(challenge_mmcs);
+    let fri_params = fri.build(challenge_mmcs);
     let log_blowup = fri_params.log_blowup;
 
     let mut rng = SmallRng::seed_from_u64(1);
@@ -176,7 +212,7 @@ fn goldilocks_blake3(log_len: usize) -> Run {
 }
 
 /// BabyBear with a Poseidon2 Merkle tree, widths 16 and 24.
-fn baby_bear_poseidon2(log_len: usize) -> Run {
+fn baby_bear_poseidon2(log_len: usize, fri: FriOpts) -> Run {
     use p3_baby_bear::{BabyBear, Poseidon2BabyBear};
 
     type Val = BabyBear;
@@ -203,7 +239,7 @@ fn baby_bear_poseidon2(log_len: usize) -> Run {
         0,
     );
     let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
-    let fri_params = FriParameters::new_benchmark(challenge_mmcs);
+    let fri_params = fri.build(challenge_mmcs);
     let log_blowup = fri_params.log_blowup;
 
     let n = permutations_for(log_len);
@@ -227,7 +263,7 @@ fn baby_bear_poseidon2(log_len: usize) -> Run {
 }
 
 /// BabyBear with a BLAKE3 Merkle tree.
-fn baby_bear_blake3(log_len: usize) -> Run {
+fn baby_bear_blake3(log_len: usize, fri: FriOpts) -> Run {
     use p3_baby_bear::BabyBear;
     use p3_blake3::Blake3;
 
@@ -243,7 +279,7 @@ fn baby_bear_blake3(log_len: usize) -> Run {
 
     let val_mmcs = ValMmcs::new(FieldHash::new(Blake3 {}), MyCompress::new(Blake3 {}), 3);
     let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
-    let fri_params = FriParameters::new_benchmark(challenge_mmcs);
+    let fri_params = fri.build(challenge_mmcs);
     let log_blowup = fri_params.log_blowup;
 
     let mut rng = SmallRng::seed_from_u64(1);
@@ -269,7 +305,7 @@ fn baby_bear_blake3(log_len: usize) -> Run {
 
 /// Mersenne31 with a Poseidon2 Merkle tree. Circle STARK, no DFT over a
 /// multiplicative coset.
-fn mersenne31_poseidon2(log_len: usize) -> Run {
+fn mersenne31_poseidon2(log_len: usize, fri: FriOpts) -> Run {
     use core::marker::PhantomData;
 
     use p3_mersenne_31::{Mersenne31, Poseidon2Mersenne31};
@@ -297,7 +333,7 @@ fn mersenne31_poseidon2(log_len: usize) -> Run {
         0,
     );
     let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
-    let fri_params = FriParameters::new_benchmark(challenge_mmcs);
+    let fri_params = fri.build(challenge_mmcs);
     let log_blowup = fri_params.log_blowup;
 
     let n = permutations_for(log_len);
@@ -325,7 +361,7 @@ fn mersenne31_poseidon2(log_len: usize) -> Run {
 }
 
 /// Mersenne31 with a BLAKE3 Merkle tree.
-fn mersenne31_blake3(log_len: usize) -> Run {
+fn mersenne31_blake3(log_len: usize, fri: FriOpts) -> Run {
     use core::marker::PhantomData;
 
     use p3_blake3::Blake3;
@@ -342,7 +378,7 @@ fn mersenne31_blake3(log_len: usize) -> Run {
 
     let val_mmcs = ValMmcs::new(FieldHash::new(Blake3 {}), MyCompress::new(Blake3 {}), 3);
     let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
-    let fri_params = FriParameters::new_benchmark(challenge_mmcs);
+    let fri_params = fri.build(challenge_mmcs);
     let log_blowup = fri_params.log_blowup;
 
     let mut rng = SmallRng::seed_from_u64(1);
@@ -373,17 +409,23 @@ fn mersenne31_blake3(log_len: usize) -> Run {
 fn main() {
     let args = Args::parse();
 
+    let fri = FriOpts {
+        log_blowup: args.log_blowup,
+        num_queries: args.num_queries,
+        query_pow_bits: args.query_pow_bits,
+    };
+
     let run = match (args.field, args.merkle_hash) {
         (FieldChoice::Goldilocks, MerkleHash::Poseidon2) => {
-            goldilocks_poseidon2(args.log_trace_length)
+            goldilocks_poseidon2(args.log_trace_length, fri)
         }
-        (FieldChoice::Goldilocks, MerkleHash::Blake3) => goldilocks_blake3(args.log_trace_length),
-        (FieldChoice::BabyBear, MerkleHash::Poseidon2) => baby_bear_poseidon2(args.log_trace_length),
-        (FieldChoice::BabyBear, MerkleHash::Blake3) => baby_bear_blake3(args.log_trace_length),
+        (FieldChoice::Goldilocks, MerkleHash::Blake3) => goldilocks_blake3(args.log_trace_length, fri),
+        (FieldChoice::BabyBear, MerkleHash::Poseidon2) => baby_bear_poseidon2(args.log_trace_length, fri),
+        (FieldChoice::BabyBear, MerkleHash::Blake3) => baby_bear_blake3(args.log_trace_length, fri),
         (FieldChoice::Mersenne31, MerkleHash::Poseidon2) => {
-            mersenne31_poseidon2(args.log_trace_length)
+            mersenne31_poseidon2(args.log_trace_length, fri)
         }
-        (FieldChoice::Mersenne31, MerkleHash::Blake3) => mersenne31_blake3(args.log_trace_length),
+        (FieldChoice::Mersenne31, MerkleHash::Blake3) => mersenne31_blake3(args.log_trace_length, fri),
     };
 
     let pcs = match args.field {
@@ -402,14 +444,16 @@ fn main() {
 
     if args.header {
         println!(
-            "date\tfield\tpcs\text_degree\tmerkle_hash\tlog_trace_len\tpermutations\tprove_s\tus_per_perm\tproof_bytes"
+            "date\tfield\tpcs\text_degree\tmerkle_hash\tlog_trace_len\tlog_blowup\tnum_queries\tpermutations\tprove_s\tus_per_perm\tproof_bytes"
         );
     }
     println!(
-        "{}\t{field}\t{pcs}\t{}\t{hash}\t{}\t{}\t{:.3}\t{:.1}\t{}",
+        "{}\t{field}\t{pcs}\t{}\t{hash}\t{}\t{}\t{}\t{}\t{:.3}\t{:.1}\t{}",
         today(),
         run.ext_degree,
         args.log_trace_length,
+        args.log_blowup,
+        args.num_queries,
         run.permutations,
         run.prove_seconds,
         run.prove_seconds * 1e6 / run.permutations as f64,

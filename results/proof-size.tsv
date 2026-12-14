@@ -1,0 +1,8 @@
+date	field	pcs	ext_degree	merkle_hash	log_trace_len	log_blowup	num_queries	permutations	prove_s	us_per_perm	proof_bytes
+2026-12-14	mersenne-31	circle	3	blake-3	10	1	100	42	0.082	1941.7	1177554
+2026-12-14	mersenne-31	circle	3	blake-3	10	2	50	42	0.159	3782.5	643563
+2026-12-14	mersenne-31	circle	3	blake-3	10	3	34	42	0.285	6789.4	471627
+2026-12-14	mersenne-31	circle	3	blake-3	10	4	25	42	0.536	12755.9	374471
+2026-12-14	mersenne-31	circle	3	blake-3	10	5	20	42	1.030	24534.4	322259
+2026-12-14	mersenne-31	circle	3	blake-3	10	6	17	42	2.219	52832.4	292487
+2026-12-14	mersenne-31	circle	3	blake-3	10	8	13	42	9.463	225305.0	248247

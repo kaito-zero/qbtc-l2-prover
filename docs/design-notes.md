@@ -271,3 +271,49 @@ exits happen precisely when many users leave at once. An exit circuit is tiny,
 so it can afford a much higher FRI blowup and far fewer queries than those
 benchmark parameters use, which trades proving time for proof size in exactly
 the direction this needs. Unmeasured so far; it belongs in phase 2.
+
+## 10. Exit proof size, and why one exit per proof will not do
+
+Section 9 put proof size on the critical path for forced exits. Measured: a
+small trace (2^10 rows) on Mersenne31 with BLAKE3 commitments, sweeping the FRI
+blowup against the query count so that `num_queries * log_blowup` stays near
+100 and soundness is held roughly constant (`results/proof-size.tsv`).
+
+| log blowup | queries | prove | proof |
+|---|---|---|---|
+| 1 | 100 | 0.08 s | 1.18 MB |
+| 2 | 50 | 0.16 s | 644 KB |
+| 3 | 34 | 0.29 s | 472 KB |
+| 4 | 25 | 0.54 s | 374 KB |
+| 5 | 20 | 1.03 s | 322 KB |
+| 6 | 17 | 2.22 s | 292 KB |
+| 8 | 13 | 9.46 s | 248 KB |
+
+The trade works, and it is cheap in the direction we need: **4.7x smaller for
+115x slower**, and the first 3.1x costs only 6.5x. Returns fall off sharply
+after a blowup of 4 or 5, which is the sensible operating point: 374 KB in half
+a second, or 322 KB in one second. For a proof a user generates once, on their
+own machine, to escape a sequencer, even ten seconds is nothing.
+
+**Two caveats, one of which is a design problem.**
+
+The absolute sizes are for the Keccak AIR, which is about 2,600 columns wide,
+and a FRI query opens every committed column. A narrow exit circuit — a Merkle
+path is 32 compressions — would be far smaller. These numbers show the shape of
+the trade, not the size of an exit proof, which is not known until the AIR
+exists.
+
+The design problem is scale. At 374 KB and a 4.5 MB block, twelve exits fit in a
+block, about 1,700 a day. If a sequencer disappears and a hundred thousand
+accounts need to leave, one proof per exit means **forty days of blocks**, which
+is not an escape hatch. A longer exit timelock does not fix it; it just means
+the deadline passes while people are still queuing.
+
+The fix is cheap and should go into the design now rather than later: **the exit
+circuit has to take many exits in one proof.** N exits is N times the rows and
+one proof, not N proofs, and since an exit proof asserts only "these accounts
+held these balances under this state root", anyone can aggregate other people's
+exits permissionlessly — no trust, no coordination, and a natural incentive for
+whoever wants out to batch themselves with the queue. It costs nothing to
+specify it this way from the start, and it cannot be retrofitted once the L1
+verifier's interface is frozen in consensus.
