@@ -1,5 +1,5 @@
 target/
 /plonky3/
 *.log.tmp
-crates/field-sweep/target/
-crates/field-sweep/Cargo.lock
+crates/stark/target/
+crates/stark/Cargo.lock

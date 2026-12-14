@@ -192,3 +192,82 @@ Proving has to keep up. At the measured 13.8 ms per transaction, two cores do
 43,478 transactions per 600-second block, so filling the DA ceiling needs about
 2.3 cores at that rate. DA and proving are the same order of magnitude, and
 proving is the side that scales with hardware. That is the case for phase 3.
+
+## 8. Phase 2 spec, and three things the measurements changed
+
+The spec is settled: account abstraction with ML-DSA-65 at the L1 boundary only,
+Mersenne31 with the Circle STARK, BLAKE3 for the outer commitments, Poseidon2
+WOTS+ at w=4 on L2, and a binary Poseidon2 state tree keyed by a u32 account id.
+`crates/stark/l2-state` implements it natively, with every hash counted, so the
+numbers below come from running it rather than from arithmetic on paper
+(`results/transfer-cost.txt`).
+
+**547 permutations per transfer**, at state depth 20 and key-tree depth 20:
+
+| | perms |
+|---|---|
+| Transaction digest | 1 |
+| WOTS+ verify, circuit worst case | 438 |
+| WOTS+ key tree path | 20 |
+| State tree, sender | 44 |
+| State tree, recipient | 44 |
+| **Total** | **547** |
+
+About 11 ms per transfer at the 20.3 microseconds per permutation measured in
+phase 0, which is conservative: that figure was taken with Poseidon2
+commitments, and phase 1 found BLAKE3 commitments roughly twice as fast.
+
+### The signature is the circuit
+
+438 of 547 permutations, **80% of the cost, is verifying the one-time
+signature**. The state tree is 16%. Anything spent optimising the tree is
+spent in the wrong place; the Winternitz chains are the circuit.
+
+That also settles w=4 for good: w=16 costs 1,086 permutations against 547, a
+2.0x penalty, to halve a signature that never reaches L1 anyway.
+
+### Tree depth is nearly free, so take depth 32
+
+The agreed plan was depth 20 or 24, to save hashes against a full depth-32 tree.
+Measured, that saving is **9%**:
+
+| Depth | perms/tx | Capacity |
+|---|---|---|
+| 20 | 547 | 1,048,576 |
+| 24 | 563 | 16,777,216 |
+| 32 | 595 | 4,294,967,296 |
+
+Four permutations per level, against 438 spent on the signature. For 9% a
+depth-32 tree makes the account id exactly a u32, which removes the range check
+the circuit would otherwise need on every id, removes the capacity ceiling, and
+removes a future migration. Worth taking.
+
+### The fee account is cheap enough to settle per transfer
+
+Crediting a fee account on every transfer costs a third leaf update, 44
+permutations, **8% more**. That is cheap enough not to bother accumulating fees
+and settling once per batch, which would need its own accounting. The fee
+recipient is still an open protocol question (see [`FEE_ACCOUNT`]); the
+measurement just says the simple answer is affordable.
+
+## 9. Correction to section 1: forced exits
+
+Section 1 called "the exit carries its own small STARK" the larger commitment,
+because it puts a verifier into consensus. That was wrong, and Jack's reasoning
+is the right way round.
+
+**L1 has to carry a STARK verifier anyway.** Verifying the batch validity proof
+is what makes this a validity rollup; the verifier is in consensus from day one.
+Given that, having exits carry their own proof costs nothing extra, while the
+alternative — L1 computing the state tree's Poseidon2 natively — would freeze
+an algebraic hash's parameters into consensus for no benefit. With BLAKE3 outer
+commitments the L1 verifier needs only Mersenne31 arithmetic and BLAKE3, and
+Poseidon2 stays strictly inside the AIR.
+
+What this does raise is **proof size**, which is now on the critical path for a
+feature that matters most when it is used in bulk. The measured proofs in
+`results/field-sweep.tsv` are 1.3 MB, which is 29% of a 4.5 MB block, and forced
+exits happen precisely when many users leave at once. An exit circuit is tiny,
+so it can afford a much higher FRI blowup and far fewer queries than those
+benchmark parameters use, which trades proving time for proof size in exactly
+the direction this needs. Unmeasured so far; it belongs in phase 2.

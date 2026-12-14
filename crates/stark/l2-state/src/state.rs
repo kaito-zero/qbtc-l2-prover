@@ -1,0 +1,393 @@
+//! The L2 account tree and the transfer that moves it, to the spec agreed for
+//! phase 2.
+//!
+//! State tree: a binary Poseidon2 Merkle tree over Mersenne31, keyed by a u32
+//! account id, with an eight-element root. Sparse, so an empty subtree costs
+//! nothing to store and the depth can be 20 or 24 without materialising a
+//! million leaves.
+
+use std::collections::HashMap;
+
+use p3_field::PrimeCharacteristicRing;
+use p3_mersenne_31::Mersenne31 as F;
+
+use crate::hash::{DIGEST_ELEMS, Digest, Hasher};
+use crate::limbs::{AMOUNT_LIMBS, MAX_MONEY, PKH_LIMBS, to_limbs};
+
+/// Elements in one account leaf before hashing.
+pub const LEAF_ELEMS: usize = AMOUNT_LIMBS + 1 + DIGEST_ELEMS + PKH_LIMBS;
+
+/// One account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    /// Smallest units. Bounded by `MAX_MONEY`, so 51 bits, so two limbs.
+    pub balance: u64,
+    /// Index of the next unused WOTS+ leaf. The circuit requires a transfer's
+    /// nonce to equal it, which is what makes a reused one-time key produce an
+    /// unsatisfiable trace instead of a forgeable signature.
+    pub leaf_counter: u32,
+    /// Root of this account's tree of WOTS+ public keys.
+    pub l2_auth_root: Digest,
+    /// Hash of the L1 ML-DSA-65 public key that owns this account. Carried
+    /// through transfers untouched; checked on deposits and exits.
+    pub l1_owner_pkh: [u8; 32],
+}
+
+impl Account {
+    pub fn empty() -> Self {
+        Self {
+            balance: 0,
+            leaf_counter: 0,
+            l2_auth_root: [F::ZERO; DIGEST_ELEMS],
+            l1_owner_pkh: [0u8; 32],
+        }
+    }
+
+    /// Flatten into field elements, in the order the AIR will read them.
+    pub fn to_elements(&self) -> [F; LEAF_ELEMS] {
+        let mut out = [F::ZERO; LEAF_ELEMS];
+        let mut i = 0;
+        for limb in to_limbs::<AMOUNT_LIMBS>(self.balance) {
+            out[i] = limb;
+            i += 1;
+        }
+        out[i] = F::from_u32(self.leaf_counter);
+        i += 1;
+        out[i..i + DIGEST_ELEMS].copy_from_slice(&self.l2_auth_root);
+        i += DIGEST_ELEMS;
+        out[i..].copy_from_slice(&crate::limbs::pkh_to_limbs(&self.l1_owner_pkh));
+        out
+    }
+
+    pub fn hash(&self, h: &Hasher) -> Digest {
+        h.hash(&self.to_elements())
+    }
+}
+
+/// A sparse binary Merkle tree. Levels count up from the leaves: level 0 holds
+/// leaf hashes, level `depth` holds the root.
+pub struct StateTree {
+    pub depth: u32,
+    /// Hash of an empty subtree, indexed by level.
+    empty: Vec<Digest>,
+    /// Non-empty nodes, keyed by (level, index).
+    nodes: HashMap<(u32, u64), Digest>,
+    accounts: HashMap<u32, Account>,
+}
+
+impl StateTree {
+    /// Build an empty tree. `depth` 20 holds about a million accounts, 24 about
+    /// sixteen million; the auth path costs one permutation per level per
+    /// account touched, so the depth is a direct cost.
+    pub fn new(h: &Hasher, depth: u32) -> Self {
+        assert!((1..=32).contains(&depth));
+        let mut empty = Vec::with_capacity(depth as usize + 1);
+        empty.push(Account::empty().hash(h));
+        for level in 1..=depth as usize {
+            let below = empty[level - 1];
+            empty.push(h.compress(below, below));
+        }
+        Self {
+            depth,
+            empty,
+            nodes: HashMap::new(),
+            accounts: HashMap::new(),
+        }
+    }
+
+    /// Largest account id this depth can address.
+    pub fn capacity(&self) -> u64 {
+        1u64 << self.depth
+    }
+
+    fn node(&self, level: u32, index: u64) -> Digest {
+        *self
+            .nodes
+            .get(&(level, index))
+            .unwrap_or(&self.empty[level as usize])
+    }
+
+    pub fn root(&self) -> Digest {
+        self.node(self.depth, 0)
+    }
+
+    pub fn account(&self, id: u32) -> Account {
+        self.accounts.get(&id).cloned().unwrap_or_else(Account::empty)
+    }
+
+    /// Sibling hashes from the leaf up to the root.
+    pub fn path(&self, id: u32) -> Vec<Digest> {
+        assert!((id as u64) < self.capacity(), "account id outside the tree");
+        (0..self.depth)
+            .map(|level| self.node(level, (id as u64 >> level) ^ 1))
+            .collect()
+    }
+
+    /// Write an account and rehash the path to the root.
+    pub fn set(&mut self, h: &Hasher, id: u32, account: Account) {
+        assert!((id as u64) < self.capacity(), "account id outside the tree");
+        assert!(account.balance <= MAX_MONEY, "balance above the total supply");
+        let mut index = id as u64;
+        let mut digest = account.hash(h);
+        self.accounts.insert(id, account);
+        self.nodes.insert((0, index), digest);
+        for level in 0..self.depth {
+            let sibling = self.node(level, index ^ 1);
+            digest = if index & 1 == 0 {
+                h.compress(digest, sibling)
+            } else {
+                h.compress(sibling, digest)
+            };
+            index >>= 1;
+            self.nodes.insert((level + 1, index), digest);
+        }
+    }
+
+    /// Recompute a root from a leaf and its path, the way the AIR will.
+    pub fn root_from_path(h: &Hasher, id: u32, leaf: Digest, path: &[Digest]) -> Digest {
+        let mut index = id as u64;
+        let mut digest = leaf;
+        for sibling in path {
+            digest = if index & 1 == 0 {
+                h.compress(digest, *sibling)
+            } else {
+                h.compress(*sibling, digest)
+            };
+            index >>= 1;
+        }
+        digest
+    }
+}
+
+/// One L2 transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    pub sender_id: u32,
+    pub recipient_id: u32,
+    pub amount: u64,
+    pub fee: u64,
+    /// Must equal the sender's `leaf_counter`.
+    pub nonce: u32,
+}
+
+impl Transfer {
+    /// The field elements a signature commits to.
+    pub fn to_elements(&self) -> Vec<F> {
+        let mut out = Vec::with_capacity(2 + 2 * AMOUNT_LIMBS + 1);
+        out.push(F::from_u32(self.sender_id));
+        out.push(F::from_u32(self.recipient_id));
+        out.extend(to_limbs::<AMOUNT_LIMBS>(self.amount));
+        out.extend(to_limbs::<AMOUNT_LIMBS>(self.fee));
+        out.push(F::from_u32(self.nonce));
+        out
+    }
+
+    /// What the sender signs.
+    pub fn digest(&self, h: &Hasher) -> Digest {
+        h.hash(&self.to_elements())
+    }
+}
+
+/// Why a transfer was refused. Each of these is a constraint the AIR has to
+/// enforce, so the list is also a checklist for the circuit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invalid {
+    /// `nonce != sender.leaf_counter`: a replayed or skipped one-time key.
+    NonceMismatch,
+    /// The sender cannot cover amount plus fee.
+    InsufficientBalance,
+    /// Sender and recipient are the same account.
+    SelfTransfer,
+    /// An id lies outside the tree's depth.
+    IdOutOfRange,
+    /// A balance would exceed the total supply.
+    BalanceOverflow,
+    /// The sender has used every WOTS+ leaf it owns.
+    KeysExhausted,
+}
+
+/// Where fees go.
+///
+/// **Assumption, not specified by the protocol yet.** The fee is credited to a
+/// fixed account so that the batch conserves value exactly; burning it would
+/// also conserve, but then the sequencer has no incentive and the supply drifts
+/// from L1's. Flagged for Jack.
+pub const FEE_ACCOUNT: u32 = 0;
+
+/// Apply a transfer, or say why it cannot be applied.
+///
+/// `key_tree_depth` bounds how many times an account may ever sign.
+pub fn apply_transfer(
+    h: &Hasher,
+    tree: &mut StateTree,
+    tx: &Transfer,
+    key_tree_depth: u32,
+) -> Result<(), Invalid> {
+    if (tx.sender_id as u64) >= tree.capacity() || (tx.recipient_id as u64) >= tree.capacity() {
+        return Err(Invalid::IdOutOfRange);
+    }
+    if tx.sender_id == tx.recipient_id {
+        return Err(Invalid::SelfTransfer);
+    }
+
+    let mut sender = tree.account(tx.sender_id);
+    if tx.nonce != sender.leaf_counter {
+        return Err(Invalid::NonceMismatch);
+    }
+    if (sender.leaf_counter as u64) >= 1u64 << key_tree_depth {
+        return Err(Invalid::KeysExhausted);
+    }
+    let total = tx.amount.checked_add(tx.fee).ok_or(Invalid::BalanceOverflow)?;
+    if sender.balance < total {
+        return Err(Invalid::InsufficientBalance);
+    }
+
+    let mut recipient = tree.account(tx.recipient_id);
+    let mut fee_account = tree.account(FEE_ACCOUNT);
+
+    if recipient.balance + tx.amount > MAX_MONEY || fee_account.balance + tx.fee > MAX_MONEY {
+        return Err(Invalid::BalanceOverflow);
+    }
+
+    sender.balance -= total;
+    sender.leaf_counter += 1;
+    recipient.balance += tx.amount;
+
+    tree.set(h, tx.sender_id, sender);
+    tree.set(h, tx.recipient_id, recipient);
+    if tx.fee > 0 && tx.recipient_id != FEE_ACCOUNT && tx.sender_id != FEE_ACCOUNT {
+        fee_account = tree.account(FEE_ACCOUNT);
+        fee_account.balance += tx.fee;
+        tree.set(h, FEE_ACCOUNT, fee_account);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn funded(h: &Hasher, depth: u32) -> StateTree {
+        let mut tree = StateTree::new(h, depth);
+        let mut a = Account::empty();
+        a.balance = 1_000_000;
+        a.l1_owner_pkh = [7u8; 32];
+        tree.set(h, 1, a);
+        tree
+    }
+
+    #[test]
+    fn leaf_is_twenty_elements_so_two_permutations() {
+        assert_eq!(LEAF_ELEMS, 20);
+        let h = Hasher::new();
+        h.reset();
+        Account::empty().hash(&h);
+        assert_eq!(h.counts().sponge, 2, "20 elements over a rate of 16");
+    }
+
+    #[test]
+    fn a_path_rebuilds_the_root() {
+        let h = Hasher::new();
+        let tree = funded(&h, 8);
+        let leaf = tree.account(1).hash(&h);
+        let path = tree.path(1);
+        assert_eq!(StateTree::root_from_path(&h, 1, leaf, &path), tree.root());
+    }
+
+    #[test]
+    fn an_empty_tree_has_a_defined_root_at_every_depth() {
+        let h = Hasher::new();
+        for depth in [1u32, 8, 20, 24] {
+            let tree = StateTree::new(&h, depth);
+            let leaf = Account::empty().hash(&h);
+            assert_eq!(
+                StateTree::root_from_path(&h, 0, leaf, &tree.path(0)),
+                tree.root(),
+                "depth {depth}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_transfer_moves_the_balance_and_the_root() {
+        let h = Hasher::new();
+        let mut tree = funded(&h, 8);
+        let before = tree.root();
+        let tx = Transfer { sender_id: 1, recipient_id: 2, amount: 1000, fee: 7, nonce: 0 };
+        apply_transfer(&h, &mut tree, &tx, 20).unwrap();
+
+        assert_eq!(tree.account(1).balance, 1_000_000 - 1007);
+        assert_eq!(tree.account(2).balance, 1000);
+        assert_eq!(tree.account(FEE_ACCOUNT).balance, 7);
+        assert_eq!(tree.account(1).leaf_counter, 1);
+        assert_ne!(tree.root(), before);
+    }
+
+    #[test]
+    fn value_is_conserved_across_a_batch() {
+        let h = Hasher::new();
+        let mut tree = funded(&h, 8);
+        let total = |t: &StateTree| -> u64 { (0..8).map(|i| t.account(i).balance).sum() };
+        let before = total(&tree);
+        for nonce in 0..5 {
+            let tx = Transfer { sender_id: 1, recipient_id: 3, amount: 100, fee: 3, nonce };
+            apply_transfer(&h, &mut tree, &tx, 20).unwrap();
+        }
+        assert_eq!(total(&tree), before, "a batch must not create or destroy value");
+    }
+
+    #[test]
+    fn a_replayed_nonce_is_refused() {
+        let h = Hasher::new();
+        let mut tree = funded(&h, 8);
+        let tx = Transfer { sender_id: 1, recipient_id: 2, amount: 10, fee: 0, nonce: 0 };
+        apply_transfer(&h, &mut tree, &tx, 20).unwrap();
+        // The same nonce is exactly the case that would reuse a WOTS+ leaf.
+        assert_eq!(
+            apply_transfer(&h, &mut tree, &tx, 20),
+            Err(Invalid::NonceMismatch)
+        );
+    }
+
+    #[test]
+    fn spending_more_than_the_balance_is_refused() {
+        let h = Hasher::new();
+        let mut tree = funded(&h, 8);
+        let tx = Transfer { sender_id: 1, recipient_id: 2, amount: 1_000_000, fee: 1, nonce: 0 };
+        assert_eq!(
+            apply_transfer(&h, &mut tree, &tx, 20),
+            Err(Invalid::InsufficientBalance),
+            "the fee has to be covered too"
+        );
+    }
+
+    #[test]
+    fn an_account_cannot_outlive_its_key_tree() {
+        let h = Hasher::new();
+        let mut tree = funded(&h, 8);
+        let mut a = tree.account(1);
+        a.leaf_counter = 4;
+        tree.set(&h, 1, a);
+        let tx = Transfer { sender_id: 1, recipient_id: 2, amount: 1, fee: 0, nonce: 4 };
+        assert_eq!(
+            apply_transfer(&h, &mut tree, &tx, 2),
+            Err(Invalid::KeysExhausted)
+        );
+    }
+
+    #[test]
+    fn ids_outside_the_tree_are_refused() {
+        let h = Hasher::new();
+        let mut tree = funded(&h, 8);
+        let tx = Transfer { sender_id: 1, recipient_id: 256, amount: 1, fee: 0, nonce: 0 };
+        assert_eq!(apply_transfer(&h, &mut tree, &tx, 20), Err(Invalid::IdOutOfRange));
+    }
+
+    #[test]
+    fn a_self_transfer_is_refused() {
+        let h = Hasher::new();
+        let mut tree = funded(&h, 8);
+        let tx = Transfer { sender_id: 1, recipient_id: 1, amount: 1, fee: 0, nonce: 0 };
+        assert_eq!(apply_transfer(&h, &mut tree, &tx, 20), Err(Invalid::SelfTransfer));
+    }
+}

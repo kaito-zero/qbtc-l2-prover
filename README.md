@@ -9,9 +9,10 @@ An experimental Rust reference prover for a proposed ZK-STARK Layer 2 on
 > project, not affiliated with or endorsed by the QBTC core developers.
 
 - Author: Kaito ([@kaito-zero](https://github.com/kaito-zero))
-- Status (2026-12-14): **phases 0 and 1 done.** The benchmarks run and the field,
-  hash and signature choices are settled by measurement. No circuit, no prover,
-  no proof of any L2 state transition yet.
+- Status (2026-12-14): **phases 0 and 1 done, phase 2 in progress.** The field,
+  hash and signature choices are settled by measurement, and the L2 state model
+  is implemented natively with every hash counted. The AIR itself is next: there
+  is still no circuit and no proof of an L2 state transition.
 - Mining hardware (a separate track): [kaito-zero/qbtc-asic-miner](https://github.com/kaito-zero/qbtc-asic-miner)
 
 ## The question this repository exists to answer
@@ -88,7 +89,7 @@ The direction is already clear enough to act on: option B is the one to build fi
 
 ## Second result: field and Merkle hash
 
-Same question, one level down. `crates/field-sweep` proves one fixed AIR (Keccak-f,
+Same question, one level down. `crates/stark/field-sweep` proves one fixed AIR (Keccak-f,
 which is bit-oriented and so means the same thing over every field) across three
 fields and two Merkle hashes. Microseconds per permutation at 2^16 rows, 2 cores:
 
@@ -113,12 +114,43 @@ These rows are **not equal-security**: the extension degrees differ (2, 3, 4)
 while the FRI parameters are held identical. The ranking is firm; the ratios
 would narrow if security were equalised. `docs/benchmark-plan.md` has the detail.
 
+## Third result: what a transfer costs the circuit
+
+`crates/stark/l2-state` implements the agreed state model natively, with every
+Poseidon2 permutation counted, so this is measured by running it
+(`results/transfer-cost.txt`). State tree depth 20, key tree depth 20, w=4:
+
+| | perms |
+|---|---|
+| Transaction digest | 1 |
+| WOTS+ verify, circuit worst case | 438 |
+| WOTS+ key tree path | 20 |
+| State tree, sender | 44 |
+| State tree, recipient | 44 |
+| **Total** | **547**, about 11 ms |
+
+**80% of the circuit is the one-time signature.** The state tree is 16%. Tuning
+the tree is tuning the wrong thing.
+
+**Tree depth is nearly free: 9% from depth 20 to depth 32.** Four permutations
+per level against 438 for the signature. Depth 32 makes the account id exactly a
+u32, which removes a range check from every transfer, the capacity ceiling, and
+a future migration. The agreed plan was depth 20 or 24 to save hashes; the
+saving is not worth those three costs.
+
+**Crediting a fee account on every transfer costs 8%**, so fees need no batch
+accounting. Who receives them is still open.
+
+Details and the two spec questions this leaves are in `docs/design-notes.md`.
+
 ## Layout
 
 ```
 crates/cost-model/   operation counts per signature scheme, x measured costs
 crates/tx-size/      L1 transaction size on the wire, for the DA compression figure
-crates/field-sweep/  one AIR proved across fields and Merkle hashes (its own workspace)
+crates/stark/        everything that links against Plonky3 (its own workspace)
+  field-sweep/       one AIR proved across fields and Merkle hashes
+  l2-state/          the L2 state model, natively, with every hash counted
 scripts/             benchmark driver and its log parser
 results/             measurements (TSV) and the raw prover logs behind them
 docs/                benchmark plan and open design questions
@@ -132,7 +164,8 @@ docs/                benchmark plan and open design questions
    STARK and BLAKE3 commitments is the fastest of the six combinations, and
    Goldilocks is three to nine times slower than the 31-bit fields.
 3. **Phase 2 — a minimal batch circuit.** Transfers plus a state-root update.
-   Profile a realistic batch.
+   The native state model and its cost are done (below); the AIR and a profiled
+   batch are not.
 4. **Phase 3 — CUDA.** Port the hot kernels (NTT/FFT, Merkle hashing) once the
    profile says which they are.
 5. **Phase 4 — FPGA.** Only after the proof parameters are frozen.
@@ -153,8 +186,10 @@ cargo test                           # unit tests against RFC 8391 / FIPS 204 an
 cargo run --bin cost-model           # proving cost per transaction, per option
 cargo run --release --bin tx-size    # L1 transaction size and the DA compression
 
-cd crates/field-sweep                # its own workspace, pinned to a Plonky3 commit
-cargo run --release -- --field mersenne31 --merkle-hash blake3 --header
+cd crates/stark                      # its own workspace, pinned to a Plonky3 commit
+cargo test --release                 # the state model's tests
+cargo run --release --bin l2-cost    # permutations per transfer
+cargo run --release --bin field-sweep -- --field mersenne31 --merkle-hash blake3 --header
 ```
 
 To re-measure, build Plonky3's example binary first:

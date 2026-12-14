@@ -1,0 +1,37 @@
+[package]
+name = "qbtc-l2-field-sweep"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Proving cost of one fixed AIR across STARK fields and Merkle hashes"
+
+[[bin]]
+name = "field-sweep"
+path = "src/main.rs"
+
+[dependencies]
+p3-baby-bear.workspace = true
+p3-blake3.workspace = true
+p3-challenger.workspace = true
+p3-circle.workspace = true
+p3-commit.workspace = true
+p3-dft.workspace = true
+p3-field.workspace = true
+p3-fri.workspace = true
+p3-goldilocks.workspace = true
+p3-keccak-air.workspace = true
+p3-maybe-rayon.workspace = true
+p3-merkle-tree.workspace = true
+p3-mersenne-31.workspace = true
+p3-symmetric.workspace = true
+p3-uni-stark.workspace = true
+
+clap.workspace = true
+postcard.workspace = true
+rand.workspace = true
+serde.workspace = true
+
+[features]
+default = ["parallel"]
+parallel = ["p3-maybe-rayon/parallel"]

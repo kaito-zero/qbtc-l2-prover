@@ -1,0 +1,21 @@
+[package]
+name = "qbtc-l2-state"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native reference implementation of the QBTC L2 state model, instrumented to count hashes"
+
+[[bin]]
+name = "l2-cost"
+path = "src/main.rs"
+
+[lib]
+name = "qbtc_l2_state"
+path = "src/lib.rs"
+
+[dependencies]
+p3-field.workspace = true
+p3-mersenne-31.workspace = true
+p3-symmetric.workspace = true
+rand.workspace = true

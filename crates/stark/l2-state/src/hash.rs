@@ -1,0 +1,155 @@
+//! The Poseidon2 instance the L2 state tree and the L2 signatures use, wrapped
+//! so that every permutation is counted.
+//!
+//! The counts are the point. An estimate of how many hashes a transfer costs is
+//! worth much less than a number produced by running the thing, and the AIR's
+//! size follows almost entirely from this count.
+//!
+//! Parameters match the Merkle configuration the field sweep measured as
+//! fastest, so the microseconds-per-permutation figure from `results/` applies
+//! directly: width 24 for absorbing (rate 16, 8-element output) and width 16
+//! for compressing two digests into one.
+
+use core::cell::Cell;
+
+use p3_field::PrimeCharacteristicRing;
+use p3_mersenne_31::{Mersenne31 as F, Poseidon2Mersenne31};
+use p3_symmetric::{
+    CryptographicHasher, PaddingFreeSponge, PseudoCompressionFunction, TruncatedPermutation,
+};
+use rand::SeedableRng;
+use rand::rngs::SmallRng;
+
+/// Field elements in a digest.
+pub const DIGEST_ELEMS: usize = 8;
+/// Elements absorbed per width-24 permutation.
+pub const RATE: usize = 16;
+
+pub type Digest = [F; DIGEST_ELEMS];
+
+type Perm16 = Poseidon2Mersenne31<16>;
+type Perm24 = Poseidon2Mersenne31<24>;
+type Sponge = PaddingFreeSponge<Perm24, 24, RATE, DIGEST_ELEMS>;
+type Compress = TruncatedPermutation<Perm16, 2, DIGEST_ELEMS, 16>;
+
+/// Where a permutation was spent, so the cost report can show a breakdown
+/// instead of one opaque total.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Absorbing, width 24.
+    pub sponge: usize,
+    /// Compressing two digests, width 16.
+    pub compress: usize,
+}
+
+impl Counts {
+    pub const fn total(&self) -> usize {
+        self.sponge + self.compress
+    }
+
+    pub fn minus(&self, other: &Self) -> Self {
+        Self {
+            sponge: self.sponge - other.sponge,
+            compress: self.compress - other.compress,
+        }
+    }
+}
+
+/// Poseidon2 over Mersenne31, counting as it goes.
+pub struct Hasher {
+    sponge: Sponge,
+    compress: Compress,
+    counts: Cell<Counts>,
+}
+
+impl Hasher {
+    /// Round constants from a fixed seed. A real deployment draws these the way
+    /// the Poseidon2 specification prescribes; for costing, any fixed set does,
+    /// since the permutation count does not depend on them.
+    pub fn new() -> Self {
+        let mut rng = SmallRng::seed_from_u64(0x9b7c_4c5a_1122_3344);
+        let perm16 = Perm16::new_from_rng_128(&mut rng);
+        let perm24 = Perm24::new_from_rng_128(&mut rng);
+        Self {
+            sponge: Sponge::new(perm24),
+            compress: Compress::new(perm16),
+            counts: Cell::new(Counts::default()),
+        }
+    }
+
+    /// Absorb `input` and squeeze one digest.
+    pub fn hash(&self, input: &[F]) -> Digest {
+        let perms = input.len().div_ceil(RATE).max(1);
+        let mut c = self.counts.get();
+        c.sponge += perms;
+        self.counts.set(c);
+        self.sponge.hash_iter(input.iter().copied())
+    }
+
+    /// Compress two digests into one, as a Merkle node does.
+    pub fn compress(&self, left: Digest, right: Digest) -> Digest {
+        let mut c = self.counts.get();
+        c.compress += 1;
+        self.counts.set(c);
+        self.compress.compress([left, right])
+    }
+
+    /// One step along a Winternitz chain: a digest to a digest, with the chain
+    /// index absorbed so that steps in different chains differ.
+    pub fn chain_step(&self, x: Digest, tweak: u32) -> Digest {
+        let mut input = [F::ZERO; DIGEST_ELEMS + 1];
+        input[..DIGEST_ELEMS].copy_from_slice(&x);
+        input[DIGEST_ELEMS] = F::from_u32(tweak);
+        self.hash(&input)
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.counts.get()
+    }
+
+    pub fn reset(&self) {
+        self.counts.set(Counts::default());
+    }
+}
+
+impl Default for Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_track_the_rate() {
+        let h = Hasher::new();
+        h.hash(&[F::ZERO; 1]);
+        assert_eq!(h.counts().sponge, 1, "a short input is still one permutation");
+        h.hash(&[F::ZERO; RATE]);
+        assert_eq!(h.counts().sponge, 2, "a full rate block is one permutation");
+        h.hash(&[F::ZERO; RATE + 1]);
+        assert_eq!(h.counts().sponge, 4, "one element over costs another");
+        h.hash(&[]);
+        assert_eq!(h.counts().sponge, 5, "an empty input still permutes once");
+    }
+
+    #[test]
+    fn compression_is_one_permutation_and_order_matters() {
+        let h = Hasher::new();
+        let a = h.hash(&[F::ONE]);
+        let b = h.hash(&[F::TWO]);
+        h.reset();
+        let ab = h.compress(a, b);
+        assert_eq!(h.counts(), Counts { sponge: 0, compress: 1 });
+        assert_ne!(ab, h.compress(b, a), "a Merkle node must not be symmetric");
+    }
+
+    #[test]
+    fn chain_steps_differ_by_tweak() {
+        let h = Hasher::new();
+        let x = h.hash(&[F::from_u32(7)]);
+        assert_ne!(h.chain_step(x, 0), h.chain_step(x, 1));
+    }
+}

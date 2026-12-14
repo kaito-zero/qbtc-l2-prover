@@ -30,15 +30,15 @@ hash). The workload is held fixed at the Keccak-f[1600] AIR, which is
 bit-oriented and so expresses the same constraint system over every field. That
 leaves the field and the hash as the only variables.
 
-`crates/field-sweep` is the harness. Plonky3's example binary offers only the
+`crates/stark/field-sweep` is the harness. Plonky3's example binary offers only the
 31-bit fields with Poseidon2 or Keccak, so Goldilocks and BLAKE3 are wired up
 here. It is its own workspace: the pinned Plonky3 git dependencies take a couple
 of minutes to build the first time, and the root workspace's tests should stay
 fast.
 
 ```
-cd crates/field-sweep
-cargo run --release -- --field mersenne31 --merkle-hash blake3 --header
+cd crates/stark
+cargo run --release --bin field-sweep -- --field mersenne31 --merkle-hash blake3 --header
 ```
 
 **Result**, microseconds per Keccak-f permutation, 2 cores, `results/field-sweep.tsv`:
