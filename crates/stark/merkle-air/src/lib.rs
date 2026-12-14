@@ -18,4 +18,4 @@ pub mod config;
 pub mod trace;
 
 pub use air::MerklePathAir;
-pub use trace::{Opening, generate_trace};
+pub use trace::{Opening, exit_digest, generate_trace};

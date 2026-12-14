@@ -38,54 +38,111 @@ impl Opening {
     }
 }
 
-/// Build a trace for `openings`, each of which must have the same depth.
+/// Build a trace for a batch of exits, and return the digest over their
+/// records.
+///
+/// The digest is the second public value: L1 recomputes it from the exit list
+/// it was handed and checks the two agree.
 ///
 /// # Panics
 ///
-/// If the openings disagree on depth, or if the row count is not a power of
-/// two. The latter is the caller's job: pad with repeats of an opening, which
-/// costs rows but no soundness, since every path is checked against the same
-/// root independently.
-pub fn generate_trace(openings: &[Opening]) -> RowMajorMatrix<F> {
-    assert!(!openings.is_empty(), "no openings to prove");
-    let depth = openings[0].siblings.len();
+/// If any opening's depth is not [`PATH_LEVELS`], or if the number of exits is
+/// not a power of two. Padding a short batch is the caller's job and cannot be
+/// done by repeating an exit, which the accumulator would count twice.
+pub fn generate_trace(openings: &[Opening]) -> (RowMajorMatrix<F>, Digest) {
+    assert!(!openings.is_empty(), "no exits to prove");
     assert!(
-        openings.iter().all(|o| o.siblings.len() == depth),
-        "openings disagree on depth"
+        openings.iter().all(|o| o.siblings.len() == PATH_LEVELS),
+        "an opening's depth is not {PATH_LEVELS}"
     );
-    let rows = openings.len() * depth;
     assert!(
-        rows.is_power_of_two(),
-        "{} openings of depth {depth} is {rows} rows, not a power of two",
+        openings.len().is_power_of_two(),
+        "{} exits is not a power of two",
         openings.len()
     );
 
+    let h = Hasher::new();
+    let rows = openings.len() * ROWS_PER_EXIT;
     let mut values = vec![F::ZERO; rows * WIDTH_COLS];
-    let mut row = 0;
-    for opening in openings {
+    let mut acc = [F::ZERO; DIGEST_ELEMS];
+
+    for (exit, opening) in openings.iter().enumerate() {
+        let base = exit * ROWS_PER_EXIT;
+        let row = |n: usize| (base + n) * WIDTH_COLS;
+
+        // The record row: the index hashed with the leaf.
+        let mut index_block = [F::ZERO; DIGEST_ELEMS];
+        index_block[0] = F::from_u64(opening.index);
+        let record = h.compress(index_block, opening.leaf);
+        {
+            let cells = &mut values[row(RECORD_ROW)..row(RECORD_ROW) + WIDTH_COLS];
+            cells[IDX] = F::from_u64(opening.index);
+            cells[ACC..ACC + DIGEST].copy_from_slice(&acc);
+            let mut state = [F::ZERO; WIDTH];
+            state[..DIGEST_ELEMS].copy_from_slice(&index_block);
+            state[DIGEST_ELEMS..].copy_from_slice(&opening.leaf);
+            cells[INPUTS..INPUTS + WIDTH].copy_from_slice(&state);
+            let produced = fill_permutation(cells, state);
+            assert_eq!(produced, record, "the record row disagrees with the hasher");
+        }
+
+        // The path, one level per row.
         let mut digest = opening.leaf;
-        let mut index = opening.index;
-        for sibling in &opening.siblings {
-            let cells = &mut values[row * WIDTH_COLS..(row + 1) * WIDTH_COLS];
-            let bit = index & 1;
+        let mut remaining = opening.index;
+        for level in 0..PATH_LEVELS {
+            let n = 1 + level;
+            let cells = &mut values[row(n)..row(n) + WIDTH_COLS];
+            let bit = remaining & 1;
             cells[CUR..CUR + DIGEST].copy_from_slice(&digest);
             cells[BIT] = F::from_u64(bit);
+            cells[IDX] = F::from_u64(remaining);
+            cells[RECORD..RECORD + DIGEST].copy_from_slice(&record);
+            cells[ACC..ACC + DIGEST].copy_from_slice(&acc);
+            let sibling = opening.siblings[level];
             let (left, right) = if bit == 0 {
-                (digest, *sibling)
+                (digest, sibling)
             } else {
-                (*sibling, digest)
+                (sibling, digest)
             };
             let mut state = [F::ZERO; WIDTH];
             state[..DIGEST_ELEMS].copy_from_slice(&left);
             state[DIGEST_ELEMS..].copy_from_slice(&right);
             cells[INPUTS..INPUTS + WIDTH].copy_from_slice(&state);
-
             digest = fill_permutation(cells, state);
-            index >>= 1;
-            row += 1;
+            remaining >>= 1;
+        }
+        assert_eq!(remaining, 0, "index {} needs more than {PATH_LEVELS} levels", opening.index);
+
+        // The accumulator row folds the record into the batch digest.
+        {
+            let cells = &mut values[row(ACC_ROW)..row(ACC_ROW) + WIDTH_COLS];
+            cells[RECORD..RECORD + DIGEST].copy_from_slice(&record);
+            cells[ACC..ACC + DIGEST].copy_from_slice(&acc);
+            let mut state = [F::ZERO; WIDTH];
+            state[..DIGEST_ELEMS].copy_from_slice(&acc);
+            state[DIGEST_ELEMS..].copy_from_slice(&record);
+            cells[INPUTS..INPUTS + WIDTH].copy_from_slice(&state);
+            acc = fill_permutation(cells, state);
         }
     }
-    RowMajorMatrix::new(values, WIDTH_COLS)
+
+    (RowMajorMatrix::new(values, WIDTH_COLS), acc)
+}
+
+/// The digest L1 computes from the exit list it was handed, to check against
+/// the proof's public value.
+///
+/// Deliberately written against `(index, leaf)` pairs rather than against the
+/// trace, so that a test comparing the two is comparing two implementations.
+pub fn exit_digest(records: &[(u64, Digest)]) -> Digest {
+    let h = Hasher::new();
+    let mut acc = [F::ZERO; DIGEST_ELEMS];
+    for &(index, leaf) in records {
+        let mut index_block = [F::ZERO; DIGEST_ELEMS];
+        index_block[0] = F::from_u64(index);
+        acc = h.compress(acc, h.compress(index_block, leaf));
+    }
+    acc
 }
 
 /// Run the permutation over `state`, writing every committed intermediate into

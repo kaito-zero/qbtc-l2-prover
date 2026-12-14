@@ -8,20 +8,16 @@ use std::time::Instant;
 
 use clap::Parser;
 use p3_uni_stark::{prove, verify};
-use qbtc_l2_merkle_air::columns::WIDTH_COLS;
+use qbtc_l2_merkle_air::columns::{PATH_LEVELS, ROWS_PER_EXIT, WIDTH_COLS};
 use qbtc_l2_merkle_air::config::{Fri, config};
-use qbtc_l2_merkle_air::{MerklePathAir, Opening, generate_trace};
+use qbtc_l2_merkle_air::{MerklePathAir, Opening, exit_digest, generate_trace};
 use qbtc_l2_state::hash::Hasher;
 use qbtc_l2_state::state::{Account, StateTree};
 
 #[derive(Parser)]
 #[command(about = "Prove a batch of QBTC L2 forced exits")]
 struct Args {
-    /// Depth of the state tree.
-    #[arg(long, default_value_t = 32)]
-    depth: u32,
-
-    /// Exits proved together. Multiplied by depth it must be a power of two.
+    /// Exits proved together. Must be a power of two.
     #[arg(long, default_value_t = 1)]
     exits: usize,
 
@@ -45,8 +41,13 @@ fn main() {
     // A tree holding every account that will exit. Balances differ so that no
     // two leaves are equal.
     let h = Hasher::new();
-    let mut tree = StateTree::new(&h, args.depth);
-    let ids: Vec<u32> = (0..args.exits as u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
+    let mut tree = StateTree::new(&h, PATH_LEVELS as u32);
+    // Spread the exiting accounts across the tree rather than clustering them,
+    // so their paths share as few nodes as possible.
+    let capacity = 1u64 << PATH_LEVELS;
+    let ids: Vec<u32> = (0..args.exits as u64)
+        .map(|i| (i.wrapping_mul(2_654_435_761) % capacity) as u32)
+        .collect();
     for (n, &id) in ids.iter().enumerate() {
         let mut account = Account::empty();
         account.balance = 100_000 + n as u64;
@@ -56,10 +57,19 @@ fn main() {
     let root = tree.root();
 
     let openings: Vec<Opening> = ids.iter().map(|&id| Opening::from_tree(&tree, &h, id)).collect();
-    let trace = generate_trace(&openings);
-    let rows = args.exits * args.depth as usize;
+    let records: Vec<(u64, _)> = openings.iter().map(|o| (o.index, o.leaf)).collect();
+    let (trace, digest) = generate_trace(&openings);
+    assert_eq!(
+        digest,
+        exit_digest(&records),
+        "the trace's exit digest disagrees with the one L1 would compute"
+    );
+    let rows = args.exits * ROWS_PER_EXIT;
 
-    let air = MerklePathAir::new(args.depth as usize);
+    let mut public = root.to_vec();
+    public.extend_from_slice(&digest);
+
+    let air = MerklePathAir::new();
     let cfg = config(Fri {
         log_blowup: args.log_blowup,
         num_queries: args.num_queries,
@@ -67,9 +77,9 @@ fn main() {
     });
 
     let start = Instant::now();
-    let proof = prove(&cfg, &air, trace, &root).expect("proving failed");
+    let proof = prove(&cfg, &air, trace, &public).expect("proving failed");
     let prove_seconds = start.elapsed().as_secs_f64();
-    verify(&cfg, &air, &proof, &root).expect("proof did not verify");
+    verify(&cfg, &air, &proof, &public).expect("proof did not verify");
     let bytes = postcard::to_allocvec(&proof).expect("proof serializes").len();
 
     // What fits in a block, given the template size nodes actually build and
@@ -80,7 +90,7 @@ fn main() {
     if args.tsv {
         println!(
             "{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{}",
-            args.depth,
+            PATH_LEVELS,
             args.exits,
             rows,
             args.log_blowup,
@@ -91,7 +101,7 @@ fn main() {
             per_block
         );
     } else {
-        println!("depth {}, {} exits, {rows} rows, {WIDTH_COLS} columns", args.depth, args.exits);
+        println!("depth {PATH_LEVELS}, {} exits, {rows} rows, {WIDTH_COLS} columns", args.exits);
         println!("FRI: blowup {}, {} queries", args.log_blowup, args.num_queries);
         println!("prove: {prove_seconds:.3} s");
         println!("proof: {bytes} bytes ({:.1} KB)", bytes as f64 / 1024.0);

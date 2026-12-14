@@ -276,18 +276,45 @@ so it can afford a much higher FRI blowup and far fewer queries than those
 benchmark parameters use, which trades proving time for proof size in exactly
 the direction this needs. Unmeasured so far; it belongs in phase 2.
 
-## 10. Exit proof size, measured on the exit circuit
+## 10. The exit circuit, measured
 
-This number has been measured twice. The first pass used the Keccak AIR, about
-2,600 columns wide, and put an exit at 374 KB. The second used the Poseidon2
-AIR as a proxy for a Merkle path — 300 columns, one permutation per row, but
-nothing tying the permutations into a path — and put it at 42.5 KB. The circuit
-now exists (`crates/stark/merkle-air`), so this section is the measurement
-rather than either estimate.
+`crates/stark/merkle-air` is the forced-exit circuit. It proves, against a
+public state root and a public digest over the exit list, that the prover knows
+a leaf and a path to that root for each exit in a batch, and that each exit's
+account index and leaf are the ones the published list says.
 
-An exit proves a Merkle path: one width-16 Poseidon2 permutation per level, so
-a depth-32 path is a 32-row trace. The path plumbing costs nine columns on top
-of the permutation's 300 — the running digest and the side bit — for 309.
+This number has now been measured three times, and the first two were estimates
+dressed as measurements. The Keccak AIR put an exit at 374 KB; the Poseidon2 AIR
+used as a proxy for a path put it at 42.5 KB. The circuit exists now, so this
+section is the measurement.
+
+### Shape
+
+An exit is **thirty-two rows**: one record row, thirty path rows, one
+accumulator row.
+
+- **record row** — hashes the account index together with the leaf. The leaf is
+  the next row's running digest, which is where the path starts, so no column
+  has to carry it.
+- **path rows** — one width-16 Poseidon2 permutation each, compressing the
+  running digest and a sibling. The index is carried *down* and consumed a bit
+  per level (`idx == bit + 2*next_idx`, zero by the end), rather than
+  accumulated upward, because the record row needs the whole index before any
+  bit has been read. That also range-constrains the index for free.
+- **accumulator row** — folds this exit's record into a running digest over the
+  batch, which is a public value. L1 recomputes it from the exit list it was
+  handed and checks the two agree.
+
+The thirty-two is why the tree depth is thirty rather than the thirty-two first
+proposed. The trace height must be a power of two, and the row-kind markers are
+periodic with the exit as their period, so an exit has to be a power of two
+rows. Thirty levels plus the two rows that bind a record is exactly thirty-two.
+Depth thirty is 1.07 billion accounts, and the earlier sweep showed depth costs
+almost nothing — 20 to 32 was 9% — so there is no reason to fight for the other
+two levels.
+
+326 columns: the permutation's 300, plus the running digest, the side bit, the
+remaining index, the record and the accumulator.
 
 ### The operating point
 
@@ -296,66 +323,73 @@ FRI blowup against query count at roughly constant soundness, one exit
 
 | log blowup | queries | prove | proof | exits per block |
 |---|---|---|---|---|
-| 1 | 100 | 9 ms | 139.6 KB | 31 |
-| 2 | 50 | 11 ms | 77.8 KB | 56 |
-| 3 | 34 | 9 ms | 60.6 KB | 72 |
-| 4 | 25 | 11 ms | 52.2 KB | 84 |
-| 5 | 20 | 15 ms | 46.8 KB | 93 |
-| 6 | 17 | 21 ms | 47.1 KB | 93 |
-| 8 | 13 | 60 ms | 44.0 KB | 99 |
+| 1 | 100 | 16 ms | 149.2 KB | 29 |
+| 2 | 50 | 15 ms | 83.0 KB | 52 |
+| 3 | 34 | 12 ms | 64.9 KB | 67 |
+| 4 | 25 | 13 ms | 54.8 KB | 80 |
+| 5 | 20 | 15 ms | 51.1 KB | 85 |
+| 6 | 17 | 19 ms | 50.0 KB | 87 |
+| 8 | 13 | 47 ms | 46.1 KB | 95 |
 
-**Blowup 5 is the operating point: 46.8 KB in 15 ms.** Past it the curve is
-flat — blowup 8 buys 6% of the size for four times the proving time.
+**Blowup 5 is the operating point: 51.1 KB in 15 ms.** Past it the curve is
+flat — blowup 8 buys 10% of the size for three times the proving time.
 
-### Batching, measured
+### Batching
 
 Proving N exits in one trace, at blowup 5 (`results/exit-batching.tsv`):
 
 | Exits | Rows | Prove | Proof | Per exit | Exits per 4.5 MB block |
 |---|---|---|---|---|---|
-| 1 | 32 | 0.01 s | 46.8 KB | 46.8 KB | 93 |
-| 4 | 128 | 0.03 s | 58.5 KB | 14.6 KB | 300 |
-| 32 | 1,024 | 0.19 s | 77.6 KB | 2.4 KB | 1,792 |
-| 256 | 8,192 | 2.08 s | 99.2 KB | 0.39 KB | 11,264 |
-| 1,024 | 32,768 | 8.75 s | 124.6 KB | 0.12 KB | 35,840 |
+| 1 | 32 | 0.02 s | 51.1 KB | 51.1 KB | 85 |
+| 4 | 128 | 0.03 s | 59.9 KB | 15.0 KB | 292 |
+| 32 | 1,024 | 0.24 s | 81.2 KB | 2.5 KB | 1,728 |
+| 256 | 8,192 | 2.45 s | 102.7 KB | 0.40 KB | 10,752 |
+| 1,024 | 32,768 | 10.09 s | 122.2 KB | 0.119 KB | 35,840 |
 
-A thousand-fold more exits cost **2.7x the proof**, because a FRI proof grows
+A thousand-fold more exits cost **2.4x the proof**, because a FRI proof grows
 with the logarithm of the trace length while the per-query column openings do
-not grow at all. Per exit that is **384 times cheaper**.
+not grow at all. Per exit that is **429 times cheaper**.
 
 For the case the feature exists for — a hundred thousand accounts leaving after
 a sequencer disappears:
 
-- one proof per exit: 93 per block, 13,392 a day, **about seven and a half days**
+- one proof per exit: 85 per block, 12,240 a day, **about eight days**
 - batched a thousand at a time: 35,840 per block, **three blocks, half an hour**
 
 The exit circuit therefore has to accept a batch, and that has to be settled
 before the L1 verifier's interface is fixed in consensus. Anyone can aggregate:
-an exit proof asserts only that these accounts held these balances under this
+an exit proof asserts only that these accounts held these leaves under this
 state root, so no trust and no coordination are needed, and whoever wants out
 has every reason to batch themselves with the queue.
 
+### What binding the records cost
+
+Almost nothing where it matters. Against the unbound path-only circuit:
+
+| | path only (309 cols) | with record binding (326 cols) |
+|---|---|---|
+| one exit | 46.8 KB | 51.1 KB |
+| 1,024 exits | 124.6 KB | 122.2 KB |
+
+Two permutations per exit against thirty for the path, so 6% more rows, and at
+batch scale the proof is the same size or smaller. The single-exit case pays 9%,
+which is the fixed cost of seventeen more columns spread over only
+thirty-two rows.
+
 ### How close the proxy was
 
-Within 10% on size and identical in shape:
+Within 10% on size and identical in shape, which is worth recording because the
+ratios were the argument and the ratios held. They come from how FRI scales, not
+from any particular circuit.
 
-| | proxy (Poseidon2 AIR) | exit circuit |
-|---|---|---|
-| one exit | 42.5 KB | 46.8 KB |
-| 1,024 exits | 123.1 KB | 124.6 KB |
-| per exit at 1,024 | 0.120 KB | 0.122 KB |
-| batching gain | 354x | 384x |
+### What is left to L1
 
-The gap is the nine path columns, the eight public values and the path
-constraints. Worth recording because the ratios were the argument and the
-ratios held: they come from how FRI scales, not from the circuit.
+Two checks the circuit deliberately does not make, because L1 can make them
+more cheaply from the published list:
 
-### What this still does not prove
-
-The AIR proves that the prover knows a leaf and a path to the public root. It
-does not bind that leaf to a particular account or withdrawal amount — the leaf
-is witness data. A real exit needs per-exit public data saying which account is
-leaving with how much, and the constraint tying it to the leaf being opened.
-That is the next increment, and it is cheap: the hashing is what costs, and the
-hashing is measured.
+- **duplicates.** Nothing stops a batch listing the same account twice. The
+  digest commits to the list as given, duplicates included, so L1 sees them.
+- **balances and ownership.** The circuit proves a leaf is in the tree; it does
+  not interpret it. L1 reads the balance and the owner's public key hash out of
+  the leaf preimage, which the exit list carries.
 
