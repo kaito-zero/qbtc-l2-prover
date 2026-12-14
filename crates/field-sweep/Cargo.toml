@@ -1,0 +1,45 @@
+# Its own workspace: the Plonky3 git dependencies take a long time to build the
+# first time, and the root workspace's tests should stay fast.
+[workspace]
+
+[package]
+name = "qbtc-l2-field-sweep"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/kaito-zero/qbtc-l2-prover"
+description = "Proving cost of one fixed AIR across STARK fields and Merkle hashes"
+
+[[bin]]
+name = "field-sweep"
+path = "src/main.rs"
+
+# Pinned to the commit the numbers in results/ were produced with.
+[dependencies]
+p3-baby-bear = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-blake3 = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-challenger = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-circle = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-commit = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-dft = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-field = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-fri = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-goldilocks = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-keccak-air = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-maybe-rayon = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-merkle-tree = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-mersenne-31 = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-symmetric = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-uni-stark = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+
+clap = { version = "4.6.1", features = ["derive"] }
+postcard = { version = "1.1.3", features = ["alloc"] }
+rand = "0.10.1"
+serde = { version = "1.0", features = ["derive"] }
+
+[features]
+default = ["parallel"]
+parallel = ["p3-maybe-rayon/parallel"]
+
+[profile.release]
+opt-level = 3

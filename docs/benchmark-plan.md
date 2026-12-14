@@ -22,33 +22,72 @@ is not in that number.
 `-Ctarget-cpu=native` and the `parallel` feature, 2 CPU cores. Raw logs are in
 `results/`.
 
-## Phase 1 — field and hash sweep
+## Phase 1 — field and hash sweep (done 2026-12-14)
 
-**Measures:** the same work across (M31 with the Circle STARK, Goldilocks) x
-(Poseidon2, BLAKE3 as the Merkle hash), including extension-field overhead and
-memory access patterns.
+**Measures:** the same AIR proved over (Mersenne31 with the Circle STARK,
+BabyBear with FRI, Goldilocks with FRI) x (Poseidon2, BLAKE3 as the Merkle
+hash). The workload is held fixed at the Keccak-f[1600] AIR, which is
+bit-oriented and so expresses the same constraint system over every field. That
+leaves the field and the hash as the only variables.
 
-**What is missing.** Plonky3's example binary only offers BabyBear, KoalaBear and
-Mersenne31, and only Poseidon2 or Keccak-f as the Merkle hash. Goldilocks and
-BLAKE3-as-Merkle-hash exist as crates (`p3-goldilocks`, `p3-blake3`) but are not
-wired into that binary. So phase 1 is not another shell script over the example;
-it needs a small harness in this repository that instantiates the STARK config
-generically over the field and the hash. That harness is the first real code to
-write here.
+`crates/field-sweep` is the harness. Plonky3's example binary offers only the
+31-bit fields with Poseidon2 or Keccak, so Goldilocks and BLAKE3 are wired up
+here. It is its own workspace: the pinned Plonky3 git dependencies take a couple
+of minutes to build the first time, and the root workspace's tests should stay
+fast.
 
-**What would change the design:**
-- If M31 wins clearly, specialise for the Circle STARK and revisit Stwo later.
-- If Goldilocks is within noise, prefer it: 64-bit limbs make the ML-DSA modulus
-  (23 bits) fit natively in products, which matters if option A is ever revisited,
-  and the extension-field arithmetic is simpler.
-- If BLAKE3 beats Poseidon2 on the host, the split matters: BLAKE3 is cheap to
-  *compute* and expensive to *prove*, so it belongs on the Merkle commitments the
-  verifier recomputes, never inside the circuit.
+```
+cd crates/field-sweep
+cargo run --release -- --field mersenne31 --merkle-hash blake3 --header
+```
 
-**Keep fixed between runs:** trace length, security bits (the example prints both
-proven and conjectured), core count, and the DFT choice. The parser refuses to
-record a run whose proof did not verify, and records the security bits in the TSV
-so that runs at different settings cannot be compared by accident.
+**Result**, microseconds per Keccak-f permutation, 2 cores, `results/field-sweep.tsv`:
+
+| Field | PCS | Merkle hash | 2^14 rows | 2^16 rows | Proof |
+|---|---|---|---|---|---|
+| Goldilocks | FRI | Poseidon2 | 8,599 | 8,594 | 2.41 MB |
+| Goldilocks | FRI | BLAKE3 | 2,504 | 2,894 | 2.42 MB |
+| BabyBear | FRI | Poseidon2 | 2,108 | 2,408 | 1.36 MB |
+| BabyBear | FRI | BLAKE3 | 1,159 | 1,392 | 1.37 MB |
+| Mersenne31 | Circle | Poseidon2 | 1,781 | 1,866 | 1.34 MB |
+| **Mersenne31** | **Circle** | **BLAKE3** | **941** | **915** | **1.34 MB** |
+
+The ranking is the same at both trace lengths. Three conclusions.
+
+**BLAKE3 beats Poseidon2 as the Merkle hash, in every field.** By 1.7x on
+BabyBear, 2.0x on Mersenne31, 3.0x on Goldilocks, with the proof size unchanged
+to within half a percent. This is the opposite of the usual assumption, and the
+reason is that the commitment hash is *computed* by the prover on the host and
+never *proven* inside the circuit. Poseidon2's algebraic structure only pays off
+when a circuit has to verify the hash, which is what happens in recursion. For a
+leaf prover that never recurses, Poseidon2 is simply a slower hash function.
+
+The caveat that comes with it: if the L2 ever aggregates proofs, the inner
+verifier hashes in-circuit and the trade reverses. One proof per batch posted
+straight to L1 needs no recursion, so BLAKE3 is right for now, but the choice is
+coupled to whether batches are ever proven in parallel and folded together.
+
+**Goldilocks loses, and not narrowly.** Three to nine times slower than the
+31-bit fields, with proofs about 1.8x larger. A 64-bit field packs half as many
+lanes into the same SIMD register, and its Poseidon2 runs at width 8 against
+width 16/24 for the 31-bit fields. The one thing it would have bought us, a
+modulus wide enough to hold products of ML-DSA's 23-bit coefficients natively,
+only mattered for the in-circuit ML-DSA route that phase 0 already ruled out.
+
+**Mersenne31 with the Circle STARK is the fastest, so the plan does not change.**
+
+**The honest caveat on all of it:** these rows are not equal-security. The
+extension degrees differ (Goldilocks 2, Mersenne31 3, BabyBear 4) while the FRI
+parameters are held identical, so the challenge spaces differ and Mersenne31's
+is the smallest. Plonky3's own example reports 59 proven and 100 conjectured
+bits for Mersenne31 at these settings. Equalising security means different query
+counts per field and would narrow the gap; by how much is not measured. The
+ranking is firm, the ratios are not.
+
+**Not done:** extension-field overhead and memory access patterns in isolation,
+which were part of the original question. Those need profiling rather than
+end-to-end timing, and are better answered against the real batch circuit in
+phase 2 than against the Keccak AIR.
 
 ## Phase 2 — minimal batch circuit
 

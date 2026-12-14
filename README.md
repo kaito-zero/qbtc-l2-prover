@@ -9,8 +9,9 @@ An experimental Rust reference prover for a proposed ZK-STARK Layer 2 on
 > project, not affiliated with or endorsed by the QBTC core developers.
 
 - Author: Kaito ([@kaito-zero](https://github.com/kaito-zero))
-- Status (2026-12-13): **phase 0.** The first benchmark runs and gives a number;
-  no circuit, no prover, no proof of any L2 state transition yet.
+- Status (2026-12-14): **phases 0 and 1 done.** The benchmarks run and the field,
+  hash and signature choices are settled by measurement. No circuit, no prover,
+  no proof of any L2 state transition yet.
 - Mining hardware (a separate track): [kaito-zero/qbtc-asic-miner](https://github.com/kaito-zero/qbtc-asic-miner)
 
 ## The question this repository exists to answer
@@ -85,11 +86,39 @@ Measured per-primitive costs behind those numbers (`results/primitives.tsv`):
 
 The direction is already clear enough to act on: option B is the one to build first.
 
+## Second result: field and Merkle hash
+
+Same question, one level down. `crates/field-sweep` proves one fixed AIR (Keccak-f,
+which is bit-oriented and so means the same thing over every field) across three
+fields and two Merkle hashes. Microseconds per permutation at 2^16 rows, 2 cores:
+
+| Field | PCS | Poseidon2 | BLAKE3 |
+|---|---|---|---|
+| Goldilocks | FRI | 8,594 | 2,894 |
+| BabyBear | FRI | 2,408 | 1,392 |
+| **Mersenne31** | **Circle** | 1,866 | **915** |
+
+**BLAKE3 beats Poseidon2 as the Merkle hash in every field**, by 1.7x to 3.0x,
+with the proof size unchanged. That is the opposite of the usual assumption, and
+the reason is that the commitment hash is computed by the prover on the host and
+never proven inside the circuit; Poseidon2's structure only pays off when a
+circuit has to verify the hash, which is what recursion does. If the L2 ever
+aggregates proofs, this reverses.
+
+**Goldilocks loses by three to nine times** and its proofs are about 1.8x larger.
+The one thing it would have bought — a modulus wide enough for ML-DSA's 23-bit
+coefficient products — only mattered for the route phase 0 already ruled out.
+
+These rows are **not equal-security**: the extension degrees differ (2, 3, 4)
+while the FRI parameters are held identical. The ranking is firm; the ratios
+would narrow if security were equalised. `docs/benchmark-plan.md` has the detail.
+
 ## Layout
 
 ```
 crates/cost-model/   operation counts per signature scheme, x measured costs
 crates/tx-size/      L1 transaction size on the wire, for the DA compression figure
+crates/field-sweep/  one AIR proved across fields and Merkle hashes (its own workspace)
 scripts/             benchmark driver and its log parser
 results/             measurements (TSV) and the raw prover logs behind them
 docs/                benchmark plan and open design questions
@@ -99,11 +128,9 @@ docs/                benchmark plan and open design questions
 
 1. **Phase 0 — primitive costs.** Done, above. Settles the account-abstraction
    question in order of magnitude.
-2. **Phase 1 — field and hash sweep.** M31/Circle vs Goldilocks, Poseidon2 vs
-   BLAKE3 for the commitments, including extension-field overhead and memory
-   access patterns. See `docs/benchmark-plan.md` for what this still needs:
-   **Goldilocks is not wired into Plonky3's example binary**, so this phase starts
-   with a harness of our own rather than a shell script.
+2. **Phase 1 — field and hash sweep.** Done, below. Mersenne31 with the Circle
+   STARK and BLAKE3 commitments is the fastest of the six combinations, and
+   Goldilocks is three to nine times slower than the 31-bit fields.
 3. **Phase 2 — a minimal batch circuit.** Transfers plus a state-root update.
    Profile a realistic batch.
 4. **Phase 3 — CUDA.** Port the hot kernels (NTT/FFT, Merkle hashing) once the
@@ -125,6 +152,9 @@ points that are settled but belong to L1 rather than to this repository.
 cargo test                           # unit tests against RFC 8391 / FIPS 204 and the bincode layout
 cargo run --bin cost-model           # proving cost per transaction, per option
 cargo run --release --bin tx-size    # L1 transaction size and the DA compression
+
+cd crates/field-sweep                # its own workspace, pinned to a Plonky3 commit
+cargo run --release -- --field mersenne31 --merkle-hash blake3 --header
 ```
 
 To re-measure, build Plonky3's example binary first:

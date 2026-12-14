@@ -1,0 +1,13 @@
+date	field	pcs	ext_degree	merkle_hash	log_trace_len	permutations	prove_s	us_per_perm	proof_bytes
+2026-12-14	goldilocks	two-adic-fri	2	poseidon-2	14	682	5.864	8598.7	2347474
+2026-12-14	goldilocks	two-adic-fri	2	blake-3	14	682	1.708	2503.7	2347986
+2026-12-14	baby-bear	two-adic-fri	4	poseidon-2	14	682	1.438	2108.3	1295614
+2026-12-14	baby-bear	two-adic-fri	4	blake-3	14	682	0.790	1158.9	1301310
+2026-12-14	mersenne-31	circle	3	poseidon-2	14	682	1.214	1780.5	1272034
+2026-12-14	mersenne-31	circle	3	blake-3	14	682	0.641	940.5	1271618
+2026-12-14	goldilocks	two-adic-fri	2	poseidon-2	16	2730	23.462	8594.0	2414386
+2026-12-14	goldilocks	two-adic-fri	2	blake-3	16	2730	7.900	2893.8	2419922
+2026-12-14	baby-bear	two-adic-fri	4	poseidon-2	16	2730	6.575	2408.2	1364694
+2026-12-14	baby-bear	two-adic-fri	4	blake-3	16	2730	3.801	1392.2	1366678
+2026-12-14	mersenne-31	circle	3	poseidon-2	16	2730	5.095	1866.4	1339450
+2026-12-14	mersenne-31	circle	3	blake-3	16	2730	2.497	914.8	1340538
