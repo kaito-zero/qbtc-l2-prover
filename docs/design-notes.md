@@ -147,3 +147,48 @@ implements or contradicts them.
 - **Mining hardware is a separate track.** SHA-256 ASIC and FPGA work lives in
   `kaito-zero/qbtc-asic-miner` and shares nothing with the proving stack beyond
   the person doing it.
+
+## 7. There is nowhere to put the state diff
+
+Found while computing what the compression is worth. `TxOut` at `cf2c93a` is:
+
+```rust
+pub struct TxOut {
+    pub value: u64,
+    pub public_key_hash: [u8; 32],
+    pub recovery: Option<RecoveryInfo>,
+}
+```
+
+No script, no data output, no OP_RETURN equivalent. So a batch cannot simply
+attach its compressed state diff to a transaction: there is no field that
+carries arbitrary bytes. Phase-one on-chain DA needs one of:
+
+1. **A data-carrying output in the node.** A consensus change, but a small and
+   well-understood one, and it makes the diff a first-class object that the
+   weight accounting can price properly.
+2. **Carrying the diff 32 bytes at a time in `public_key_hash` fields.** Works
+   today with no node change, at 41 physical bytes per 32 bytes of payload, a
+   28% overhead. It also mints unspendable outputs, so it bloats the UTXO set
+   permanently unless the node learns to recognise and prune them, which is most
+   of the work of option 1 anyway.
+
+What it costs, against the 4,500,000-byte template limit the node actually
+builds (`cargo run --release --bin tx-size`):
+
+| | tx per block | tx/s |
+|---|---|---|
+| L1 today, 1-in/2-out | 818 | 1.4 |
+| L2, diff in a data output | 63,349 | 106 |
+| L2, diff in `public_key_hash` outputs | 49,443 | 82 |
+
+So the L2 is worth roughly 60-78x in throughput, and the choice above is worth
+about 22% of that. Note that the binding limit on L1 today is bytes, not weight
+or sigops: a block fills at 818 transfers while the weight limit would allow
+5,534. The weight accounting is calibrated for something other than what the
+signatures actually cost.
+
+Proving has to keep up. At the measured 13.8 ms per transaction, two cores do
+43,478 transactions per 600-second block, so filling the DA ceiling needs about
+2.3 cores at that rate. DA and proving are the same order of magnitude, and
+proving is the side that scales with hardware. That is the case for phase 3.

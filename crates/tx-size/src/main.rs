@@ -13,6 +13,26 @@ struct TxOut { value: u64, public_key_hash: [u8; 32], recovery: Option<RecoveryI
 #[derive(Serialize, Deserialize)]
 struct Transaction { inputs: Vec<TxIn>, outputs: Vec<TxOut>, witnesses: Vec<TxWitness> }
 
+
+/// Block limits from src/config.rs at cf2c93a.
+mod limits {
+    /// Hard cap a node will accept.
+    pub const MAX_BLOCK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+    /// Largest block the node builds itself, so this is what the network produces.
+    pub const MAX_TEMPLATE_BLOCK_BYTES: usize = 4_500_000;
+    /// Kept free for the header and coinbase when packing.
+    pub const BLOCK_TEMPLATE_RESERVE_BYTES: usize = 64 * 1024;
+    pub const MAX_BLOCK_WEIGHT: u64 = 32_000_000;
+    pub const MAX_BLOCK_SIGOPS: usize = 80_000;
+    /// ASERT target spacing, seconds.
+    pub const BLOCK_SPACING_S: f64 = 600.0;
+}
+
+/// Weight units, as Transaction::get_weight() computes them.
+fn weight(n_in: usize, n_out: usize, physical: usize) -> u64 {
+    ((n_in * 41 + n_out * 40) * 3 + physical) as u64
+}
+
 fn tx(n_in: usize, n_out: usize) -> Transaction {
     Transaction {
         inputs: (0..n_in).map(|_| TxIn { previous_output_hash: [0; 32], vout: 0 }).collect(),
@@ -57,6 +77,59 @@ fn main() {
     println!("transaction spending more inputs compresses better: a 2-in/2-out transfer");
     println!("is {:.0}x at 35 bytes per account.",
         bincode::serialize(&tx(2, 2)).unwrap().len() as f64 / 70.0);
+
+    throughput(l1 as usize);
+}
+
+/// What the compression is worth in transactions per second, and where the
+/// ceiling actually sits.
+fn throughput(l1_tx_bytes: usize) {
+    use limits::*;
+    let usable = MAX_TEMPLATE_BLOCK_BYTES - BLOCK_TEMPLATE_RESERVE_BYTES;
+    let w = weight(1, 2, l1_tx_bytes);
+
+    println!("\n\nThroughput");
+    println!("==========");
+    println!("Block limits: {MAX_TEMPLATE_BLOCK_BYTES} bytes built (hard cap {MAX_BLOCK_SIZE_BYTES}),");
+    println!("{MAX_BLOCK_WEIGHT} WU, {MAX_BLOCK_SIGOPS} sigops, {BLOCK_SPACING_S:.0} s spacing.");
+
+    println!("\nL1 today, 1-in/2-out transfers ({l1_tx_bytes} bytes, {w} WU, 1 sigop each):");
+    let by_bytes = usable / l1_tx_bytes;
+    let by_weight = (MAX_BLOCK_WEIGHT / w) as usize;
+    println!("  limited by bytes:   {by_bytes:>7} tx/block");
+    println!("  limited by weight:  {by_weight:>7} tx/block");
+    println!("  limited by sigops:  {MAX_BLOCK_SIGOPS:>7} tx/block");
+    let l1_tps = by_bytes.min(by_weight).min(MAX_BLOCK_SIGOPS);
+    println!("  -> bytes bind: {l1_tps} tx/block = {:.2} tx/s", l1_tps as f64 / BLOCK_SPACING_S);
+
+    // The L2 posts state diffs instead. There is no data-carrying output in
+    // TxOut (value, public_key_hash, recovery), so a diff cannot simply be
+    // attached to a transaction: either the node gains a data output, or the
+    // diff is carried 32 bytes at a time in public_key_hash fields.
+    println!("\nL2 with on-chain DA, 70 bytes of state diff per transfer:");
+    for (label, overhead) in [
+        ("with a data output (needs a node change)", 1.0),
+        ("carried in 32-byte public_key_hash outputs", 41.0 / 32.0),
+    ] {
+        let bytes_per_tx = 70.0 * overhead;
+        let per_block = (usable as f64 / bytes_per_tx) as usize;
+        println!(
+            "  {label:<42} {per_block:>7} tx/block = {:>6.0} tx/s",
+            per_block as f64 / BLOCK_SPACING_S
+        );
+    }
+
+    // Proving has to keep up with whatever DA allows.
+    println!("\nProving, at the measured 13.8 ms/tx on 2 cores:");
+    let per_block_2c = (BLOCK_SPACING_S / 0.0138) as usize;
+    println!("  {per_block_2c} tx per 600 s block = {:.0} tx/s", per_block_2c as f64 / BLOCK_SPACING_S);
+    let da_limited = (usable as f64 / (70.0 * 41.0 / 32.0)) as usize;
+    println!(
+        "  to fill the DA ceiling of {da_limited} tx/block needs {:.1} cores at that rate",
+        2.0 * da_limited as f64 * 0.0138 / BLOCK_SPACING_S
+    );
+    println!("\n  So DA and proving land within the same order of magnitude, and proving");
+    println!("  is the side that needs more cores or a GPU. That is what phase 3 is for.");
 }
 
 #[cfg(test)]
