@@ -49,6 +49,19 @@ enum FieldChoice {
     Mersenne31,
 }
 
+/// Which AIR is proved. The field comparison holds this fixed; the exit-proof
+/// question needs a narrow one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum Objective {
+    /// Keccak-f[1600]. Bit-oriented, so it means the same thing over every
+    /// field, which is what makes the field comparison fair. About 2,600
+    /// columns wide.
+    Keccak,
+    /// The Poseidon2 permutation, width 16. Narrow, and the primitive an exit
+    /// circuit is actually built from: a Merkle path is one of these per level.
+    Poseidon2,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum MerkleHash {
     /// Field-native, cheap to prove, more expensive to compute on the host.
@@ -65,6 +78,11 @@ struct Args {
     field: FieldChoice,
     #[arg(long, value_enum)]
     merkle_hash: MerkleHash,
+    /// Which AIR to prove. The Poseidon2 objective is implemented for
+    /// Mersenne31 with BLAKE3 commitments only, which is the configuration
+    /// phases 0 and 1 settled on.
+    #[arg(long, value_enum, default_value = "keccak")]
+    objective: Objective,
     /// Trace length as a power of two. 2^14 gives 682 permutations.
     #[arg(long, default_value_t = 14)]
     log_trace_length: usize,
@@ -406,6 +424,90 @@ fn mersenne31_blake3(log_len: usize, fri: FriOpts) -> Run {
     }
 }
 
+/// The Poseidon2 permutation AIR over Mersenne31, committed with BLAKE3.
+///
+/// One permutation per row, so a Merkle path of depth 32 is a 32-row trace.
+/// `p3-poseidon2-air` is deprecated upstream as of 0.9.0 but is the current API
+/// at the commit this repository pins, and a hand-written Poseidon2 AIR is the
+/// next piece of work regardless.
+#[allow(deprecated)]
+fn mersenne31_blake3_poseidon2_air(log_len: usize, fri: FriOpts) -> Run {
+    use core::marker::PhantomData;
+
+    use p3_blake3::Blake3;
+    use p3_mersenne_31::{
+        GenericPoseidon2LinearLayersMersenne31, MERSENNE31_POSEIDON2_HALF_FULL_ROUNDS,
+        MERSENNE31_POSEIDON2_PARTIAL_ROUNDS_16, MERSENNE31_S_BOX_DEGREE, Mersenne31,
+    };
+    use p3_poseidon2_air::{Poseidon2Air, RoundConstants, generate_trace_rows};
+
+    type Val = Mersenne31;
+    type Challenge = BinomialExtensionField<Val, 3>;
+    type FieldHash = SerializingHasher<Blake3>;
+    type MyCompress = CompressionFunctionFromHasher<Blake3, 2, 32>;
+    type ValMmcs = MerkleTreeMmcs<Val, u8, FieldHash, MyCompress, 2, 32>;
+    type ChallengeMmcs = ExtensionMmcs<Val, Challenge, ValMmcs>;
+    type Challenger = SerializingChallenger32<Val, HashChallenger<u8, Blake3, 32>>;
+    type Pcs = CirclePcs<Val, ValMmcs, ChallengeMmcs>;
+
+    const WIDTH: usize = 16;
+    const SBOX_DEGREE: u64 = MERSENNE31_S_BOX_DEGREE;
+    const SBOX_REGISTERS: usize = 1;
+    const PARTIAL_ROUNDS: usize = MERSENNE31_POSEIDON2_PARTIAL_ROUNDS_16;
+    const HALF_FULL_ROUNDS: usize = MERSENNE31_POSEIDON2_HALF_FULL_ROUNDS;
+
+    let val_mmcs = ValMmcs::new(FieldHash::new(Blake3 {}), MyCompress::new(Blake3 {}), 3);
+    let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
+    let fri_params = fri.build(challenge_mmcs);
+    let log_blowup = fri_params.log_blowup;
+
+    let mut rng = SmallRng::seed_from_u64(1);
+    let constants: RoundConstants<Val, WIDTH, HALF_FULL_ROUNDS, PARTIAL_ROUNDS> =
+        RoundConstants::from_rng(&mut rng);
+    let air: Poseidon2Air<
+        Val,
+        GenericPoseidon2LinearLayersMersenne31,
+        WIDTH,
+        SBOX_DEGREE,
+        SBOX_REGISTERS,
+        HALF_FULL_ROUNDS,
+        PARTIAL_ROUNDS,
+    > = Poseidon2Air::new(constants.clone());
+
+    let n = 1usize << log_len;
+    let inputs: Vec<[Val; WIDTH]> = (0..n).map(|_| rng.random()).collect();
+    let trace = generate_trace_rows::<
+        Val,
+        GenericPoseidon2LinearLayersMersenne31,
+        WIDTH,
+        SBOX_DEGREE,
+        SBOX_REGISTERS,
+        HALF_FULL_ROUNDS,
+        PARTIAL_ROUNDS,
+    >(inputs, &constants, log_blowup);
+    let width = trace.values.len() / n;
+
+    let pcs = Pcs {
+        mmcs: val_mmcs,
+        fri_params,
+        _phantom: PhantomData,
+    };
+    let config = StarkConfig::new(pcs, Challenger::from_hasher(vec![], Blake3 {}));
+
+    let t = Instant::now();
+    let proof = prove(&config, &air, trace, &[]).unwrap();
+    let prove_seconds = t.elapsed().as_secs_f64();
+    verify(&config, &air, &proof, &[]).expect("proof did not verify");
+    eprintln!("Poseidon2 AIR: {width} columns, {n} permutations");
+
+    Run {
+        permutations: n,
+        prove_seconds,
+        proof_bytes: postcard::to_allocvec(&proof).unwrap().len(),
+        ext_degree: 3,
+    }
+}
+
 fn main() {
     let args = Args::parse();
 
@@ -415,7 +517,17 @@ fn main() {
         query_pow_bits: args.query_pow_bits,
     };
 
-    let run = match (args.field, args.merkle_hash) {
+    if args.objective == Objective::Poseidon2 {
+        assert!(
+            args.field == FieldChoice::Mersenne31 && args.merkle_hash == MerkleHash::Blake3,
+            "the poseidon2 objective is implemented for mersenne31 with blake3 only"
+        );
+    }
+
+    let run = if args.objective == Objective::Poseidon2 {
+        mersenne31_blake3_poseidon2_air(args.log_trace_length, fri)
+    } else {
+        match (args.field, args.merkle_hash) {
         (FieldChoice::Goldilocks, MerkleHash::Poseidon2) => {
             goldilocks_poseidon2(args.log_trace_length, fri)
         }
@@ -426,6 +538,7 @@ fn main() {
             mersenne31_poseidon2(args.log_trace_length, fri)
         }
         (FieldChoice::Mersenne31, MerkleHash::Blake3) => mersenne31_blake3(args.log_trace_length, fri),
+        }
     };
 
     let pcs = match args.field {
@@ -444,13 +557,14 @@ fn main() {
 
     if args.header {
         println!(
-            "date\tfield\tpcs\text_degree\tmerkle_hash\tlog_trace_len\tlog_blowup\tnum_queries\tpermutations\tprove_s\tus_per_perm\tproof_bytes"
+            "date\tfield\tpcs\text_degree\tmerkle_hash\tobjective\tlog_trace_len\tlog_blowup\tnum_queries\tpermutations\tprove_s\tus_per_perm\tproof_bytes"
         );
     }
     println!(
-        "{}\t{field}\t{pcs}\t{}\t{hash}\t{}\t{}\t{}\t{}\t{:.3}\t{:.1}\t{}",
+        "{}\t{field}\t{pcs}\t{}\t{hash}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.1}\t{}",
         today(),
         run.ext_degree,
+        match args.objective { Objective::Keccak => "keccak-f", Objective::Poseidon2 => "poseidon2" },
         args.log_trace_length,
         args.log_blowup,
         args.num_queries,

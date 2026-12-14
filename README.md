@@ -144,6 +144,28 @@ saving is not worth those three costs.
 **Crediting a fee account on every transfer costs 11%**, so fees need no batch
 accounting. Who receives them is still open.
 
+## Fourth result: an exit proof is 44 KB, and batching is worth 354x
+
+An exit proves a Merkle path: one Poseidon2 permutation per level, so depth 32
+is a 32-row trace, 300 columns wide, committed with BLAKE3. At a FRI blowup of 5
+that is **44 KB in 21 ms** (`results/exit-proof-size.tsv`) — not the 1.18 MB the
+first pass suggested, which was measured on the 2,600-column Keccak AIR.
+
+Proving many exits in one trace costs almost nothing extra
+(`results/exit-batching.tsv`):
+
+| Exits | Proof | Per exit | Exits per block |
+|---|---|---|---|
+| 1 | 42.5 KB | 42.5 KB | 101 |
+| 32 | 74.2 KB | 2.3 KB | 1,867 |
+| 1,024 | 123.1 KB | 0.12 KB | 36,052 |
+
+A thousand-fold more exits cost 2.9x the proof, because FRI grows with the log
+of the trace length. For the case this feature exists for — a hundred thousand
+accounts leaving after a sequencer disappears — that is **seven days against
+half an hour**. The exit circuit has to take a batch, and it has to be specified
+before the L1 verifier's interface is frozen in consensus.
+
 Details and the two spec questions this leaves are in `docs/design-notes.md`.
 
 ## Layout
@@ -152,7 +174,7 @@ Details and the two spec questions this leaves are in `docs/design-notes.md`.
 crates/cost-model/   operation counts per signature scheme, x measured costs
 crates/tx-size/      L1 transaction size on the wire, for the DA compression figure
 crates/stark/        everything that links against Plonky3 (its own workspace)
-  field-sweep/       one AIR proved across fields and Merkle hashes
+  field-sweep/       AIRs proved across fields, Merkle hashes and FRI settings
   l2-state/          the L2 state model, natively, with every hash counted
 scripts/             benchmark driver and its log parser
 results/             measurements (TSV) and the raw prover logs behind them
