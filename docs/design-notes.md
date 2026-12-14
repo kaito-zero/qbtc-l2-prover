@@ -90,3 +90,60 @@ deepest plausible reorg by a comfortable margin, and QBTC's history includes
 hard-coded checkpoints and a difficulty rescue at block 1938, which suggests the
 reorg assumptions should be checked against what the chain has actually done
 rather than against theory.
+
+## 5. Data availability: what the compression actually is
+
+Checked rather than assumed, because the figure gets quoted.
+
+`cargo run --release --bin tx-size` serialises the node's own `Transaction`
+structure with bincode 1.3, the way `src/transaction.rs` does at `cf2c93a`:
+
+| Transaction | Total | Core (inputs + outputs) | Witness |
+|---|---|---|---|
+| 1 in / 2 out | 5,419 bytes | 134 | 5,277 |
+| 1 in / 1 out | 5,378 bytes | 93 | 5,277 |
+| 2 in / 2 out | 10,732 bytes | 170 | 10,554 |
+
+The witness (ML-DSA-65 signature 3,309 + public key 1,952 per input) is over
+97% of a transaction. That is the whole case for the L2 in one number.
+
+Against a state diff of 30-40 bytes per modified account, with a transfer
+modifying two accounts:
+
+| Bytes per account | Diff per transfer | Compression |
+|---|---|---|
+| 30 | 60 | 90x |
+| 35 | 70 | 77x |
+| 40 | 80 | 68x |
+
+So **about 68-90x**, and the 80-100x figure holds only at the optimistic end of
+the 30-40 byte range. Two caveats worth carrying: the two sides use different
+state models (an L1 UTXO set against an L2 account tree), and a transaction
+spending more inputs compresses better, because its witness grows while the
+number of modified accounts does not. A 2-in/2-out transfer is 153x at 35 bytes
+per account.
+
+None of this changes the conclusion. It only means the number to quote publicly
+is 70-90x, not 100x.
+
+## 6. Agreed, and outside this repository
+
+Recorded so that the absence of code for them is visibly deliberate rather than
+an oversight. These are L1 and protocol decisions; nothing in this repository
+implements or contradicts them.
+
+- **Finality.** Sub-second L2 receipts are soft confirmations only. Settlement
+  finality requires the L1 proof transaction to be buried under PoW
+  confirmations. Any L2 wallet or exchange integration has to show these as two
+  distinct states, or it will mis-report a reorged batch as settled.
+- **No ECC anywhere in the trust path.** Lock and withdrawal scripts, and any
+  stablecoin issuer keys, must be PQ-native. A classical multisig bridge would
+  reintroduce exactly the Shor exposure the chain exists to remove, and it would
+  do so at the point where the most value is concentrated.
+- **L1 state anchoring and verifier integration.** To be co-designed once the
+  benchmarks settle the field and hash and the proof spec is stable. This is
+  phase 5 in the README; it depends on the answer to section 1 above, since
+  the forced-exit route decides what L1 actually has to verify.
+- **Mining hardware is a separate track.** SHA-256 ASIC and FPGA work lives in
+  `kaito-zero/qbtc-asic-miner` and shares nothing with the proving stack beyond
+  the person doing it.

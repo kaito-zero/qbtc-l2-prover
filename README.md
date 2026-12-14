@@ -21,6 +21,12 @@ why a block holds roughly 123 transactions instead of 2,700. An L2 that proves
 batches of transfers and posts only a validity proof plus compressed state diffs
 removes those signatures from the data that L1 must carry.
 
+Measured, so the motivation is not hand-waved: a 1-input/2-output QBTC transfer
+is **5,419 bytes on the wire, of which 5,277 is the witness** — over 97%
+signature and public key (`cargo run --release --bin tx-size`). Posting state
+diffs instead compresses that by **about 68-90x**, depending on where in the
+30-40 bytes-per-account range the diff encoding lands.
+
 That leaves one design decision, and it decides the whole prover:
 
 - **Option A — verify ML-DSA-65 inside the circuit.** L2 accounts keep their
@@ -83,6 +89,7 @@ The direction is already clear enough to act on: option B is the one to build fi
 
 ```
 crates/cost-model/   operation counts per signature scheme, x measured costs
+crates/tx-size/      L1 transaction size on the wire, for the DA compression figure
 scripts/             benchmark driver and its log parser
 results/             measurements (TSV) and the raw prover logs behind them
 docs/                benchmark plan and open design questions
@@ -102,16 +109,22 @@ docs/                benchmark plan and open design questions
 4. **Phase 3 — CUDA.** Port the hot kernels (NTT/FFT, Merkle hashing) once the
    profile says which they are.
 5. **Phase 4 — FPGA.** Only after the proof parameters are frozen.
+6. **Phase 5 — L1 state anchoring and verifier integration.** Co-designed with
+   the node, once the benchmarks settle the field and hash and the proof spec is
+   stable. Depends on the forced-exit question in `docs/design-notes.md`.
 
-Open design questions that affect the circuit, not just its speed, are in
-`docs/design-notes.md`: forced exits when a sequencer disappears, and one-time-key
-reuse in hash-based signatures.
+`docs/design-notes.md` holds the questions that affect what the circuit proves
+rather than how fast it proves it: forced exits when a sequencer disappears,
+one-time-key reuse in hash-based signatures, the Winternitz parameter under
+on-chain DA, reorg handling, the measured compression figure, and a list of
+points that are settled but belong to L1 rather than to this repository.
 
 ## Building
 
 ```
-cargo test             # the operation counts have unit tests against RFC 8391 / FIPS 204
-cargo run --bin cost-model
+cargo test                           # unit tests against RFC 8391 / FIPS 204 and the bincode layout
+cargo run --bin cost-model           # proving cost per transaction, per option
+cargo run --release --bin tx-size    # L1 transaction size and the DA compression
 ```
 
 To re-measure, build Plonky3's example binary first:
