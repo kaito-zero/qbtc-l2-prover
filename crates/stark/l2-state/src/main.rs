@@ -44,7 +44,7 @@ fn main() {
     let state_depth: u32 = std::env::args()
         .nth(1)
         .and_then(|a| a.parse().ok())
-        .unwrap_or(20);
+        .unwrap_or(32);
     let key_depth: u32 = std::env::args()
         .nth(2)
         .and_then(|a| a.parse().ok())

@@ -1,6 +1,6 @@
 QBTC L2: permutations the circuit spends on one transfer
 ========================================================
-State tree depth 20, WOTS+ key tree depth 20, w=4.
+State tree depth 32, WOTS+ key tree depth 20, w=4.
 Measured by running the operations, not estimated.
 
                                          sponge  compr   total
@@ -8,26 +8,26 @@ Measured by running the operations, not estimated.
   WOTS+ verify (circuit worst case)         438      0     438
     of which actually walked                273  (this signature's digits)
   WOTS+ key tree path                         0     20      20
-  state tree: sender                          4     40      44
-  state tree: recipient                       4     40      44
-  state tree: fee account                     4     40      44
+  state tree: sender                          4     64      68
+  state tree: recipient                       4     64      68
+  state tree: fee account                     4     64      68
 
-  TOTAL, fee settled once per batch         447    100     547
-  TOTAL, fee account touched per tx         451    140     591
+  TOTAL, fee settled once per batch         447    148     595
+  TOTAL, fee account touched per tx         451    212     663
 
 At 20.3 us per permutation:
-  fee settled per batch      11.1 ms/tx       90 tx/s on one core
-  fee account per tx         12.0 ms/tx       83 tx/s on one core
+  fee settled per batch      12.1 ms/tx       83 tx/s on one core
+  fee account per tx         13.5 ms/tx       74 tx/s on one core
 
-  Touching the fee account on every transfer costs 8% more.
+  Touching the fee account on every transfer costs 11% more.
 
 Winternitz parameter, with the rest of the transfer held fixed:
-  w=4   125 chains     547 perms/tx     11.1 ms/tx   signature  4000 bytes
-  w=16   63 chains    1086 perms/tx     22.0 ms/tx   signature  2016 bytes
+  w=4   125 chains     595 perms/tx     12.1 ms/tx   signature  4000 bytes
+  w=16   63 chains    1134 perms/tx     23.0 ms/tx   signature  2016 bytes
 
 State tree depth, with the rest held fixed:
   depth 20    547 perms/tx     11.1 ms/tx   capacity      1048576 accounts
   depth 24    563 perms/tx     11.4 ms/tx   capacity     16777216 accounts
   depth 32    595 perms/tx     12.1 ms/tx   capacity   4294967296 accounts
 
-For comparison, the sequencer's own cost to apply the transfer: 66 permutations.
+For comparison, the sequencer's own cost to apply the transfer: 102 permutations.

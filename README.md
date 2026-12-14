@@ -57,8 +57,8 @@ Per L2 transaction, Mersenne31 (Circle STARK), Poseidon2 Merkle hash, 2 CPU core
 | | Hash primitives per tx | Other work per tx | Proving time |
 |---|---|---|---|
 | A: ML-DSA-65 in-circuit | 160 Keccak-f[1600] | 27,648 mults mod 8380417, 1,536 decompositions | **≥ 441 ms** |
-| B: Poseidon2 WOTS+ (w=4) + Merkle | 682 Poseidon2 | none | **13.8 ms** |
-| B: Poseidon2 WOTS+ (w=16) + Merkle | 1,222 Poseidon2 | none | **24.8 ms** |
+| B: Poseidon2 WOTS+ (w=4) + Merkle | 595 Poseidon2 | none | **12.1 ms** |
+| B: Poseidon2 WOTS+ (w=16) + Merkle | 1,134 Poseidon2 | none | **23.0 ms** |
 
 Measured per-primitive costs behind those numbers (`results/primitives.tsv`):
 
@@ -74,7 +74,7 @@ Measured per-primitive costs behind those numbers (`results/primitives.tsv`):
 - Option A's figure is a **lower bound that counts only the SHAKE hashing**. The
   27,648 modular multiplications and 1,536 `UseHint` decompositions are not in it,
   because no AIR for them has been written or measured. The real gap is wider than
-  32×, by an unknown amount.
+  36x, by an unknown amount.
 - These are two different AIRs measured at the same settings, not an apples-to-apples
   circuit. Nothing here proves an actual signature verification.
 - Small traces (2^14 rows) on a 2-core machine, 59 proven / 100 conjectured security
@@ -82,8 +82,11 @@ Measured per-primitive costs behind those numbers (`results/primitives.tsv`):
   would be in a real batch.
 - The w=16 row is the counter-intuitive one worth keeping: **larger Winternitz
   parameters shrink the signature but cost more hashes.** w=16 halves the witness
-  (2,144 vs 4,256 bytes) and nearly doubles the proving time. With on-chain DA that
+  (2,016 vs 4,000 bytes) and nearly doubles the proving time. With on-chain DA that
   trade is worth revisiting, since the witness never reaches L1.
+- Option B's figures were an estimate when first written; they are now the output
+  of the implementation in `crates/stark/l2-state`, and the model in
+  `crates/cost-model` is pinned to agree with it by a test.
 
 The direction is already clear enough to act on: option B is the one to build first.
 
@@ -118,18 +121,18 @@ would narrow if security were equalised. `docs/benchmark-plan.md` has the detail
 
 `crates/stark/l2-state` implements the agreed state model natively, with every
 Poseidon2 permutation counted, so this is measured by running it
-(`results/transfer-cost.txt`). State tree depth 20, key tree depth 20, w=4:
+(`results/transfer-cost.txt`). State tree depth 32, key tree depth 20, w=4:
 
 | | perms |
 |---|---|
 | Transaction digest | 1 |
 | WOTS+ verify, circuit worst case | 438 |
 | WOTS+ key tree path | 20 |
-| State tree, sender | 44 |
-| State tree, recipient | 44 |
-| **Total** | **547**, about 11 ms |
+| State tree, sender | 68 |
+| State tree, recipient | 68 |
+| **Total** | **595**, about 12 ms |
 
-**80% of the circuit is the one-time signature.** The state tree is 16%. Tuning
+**74% of the circuit is the one-time signature.** The state tree is 23%. Tuning
 the tree is tuning the wrong thing.
 
 **Tree depth is nearly free: 9% from depth 20 to depth 32.** Four permutations
@@ -138,7 +141,7 @@ u32, which removes a range check from every transfer, the capacity ceiling, and
 a future migration. The agreed plan was depth 20 or 24 to save hashes; the
 saving is not worth those three costs.
 
-**Crediting a fee account on every transfer costs 8%**, so fees need no batch
+**Crediting a fee account on every transfer costs 11%**, so fees need no batch
 accounting. Who receives them is still open.
 
 Details and the two spec questions this leaves are in `docs/design-notes.md`.

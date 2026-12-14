@@ -67,9 +67,9 @@ permutations per transaction.
 
 ## 3. Winternitz parameter, with on-chain DA
 
-Normally a larger Winternitz parameter is strictly good: w=16 gives a 2,144-byte
-signature against 4,256 bytes at w=4. But the phase 0 numbers show it costs nearly
-twice the proving time (1,222 against 682 Poseidon2 permutations), because the
+Normally a larger Winternitz parameter is strictly good: w=16 gives a 2,016-byte
+signature against 4,000 bytes at w=4. But it costs nearly twice the proving time
+(1,134 against 595 Poseidon2 permutations per transfer, measured), because the
 chains get longer faster than the number of chains falls.
 
 Under this DA design the L2 signature **never reaches L1** — only the proof and the
@@ -78,7 +78,8 @@ weaker here, and the cheaper-to-prove parameter looks better. The remaining reas
 to care about witness size is sequencer bandwidth and prover memory, which phase 2
 will measure.
 
-Tentative: start at w=4 and revisit after phase 2.
+Settled at w=4: section 8 measures the penalty at 1.9x, against a signature that
+never reaches L1.
 
 ## 4. Reorg handling, to confirm
 
@@ -188,10 +189,12 @@ or sigops: a block fills at 818 transfers while the weight limit would allow
 5,534. The weight accounting is calibrated for something other than what the
 signatures actually cost.
 
-Proving has to keep up. At the measured 13.8 ms per transaction, two cores do
-43,478 transactions per 600-second block, so filling the DA ceiling needs about
-2.3 cores at that rate. DA and proving are the same order of magnitude, and
-proving is the side that scales with hardware. That is the case for phase 3.
+Proving has to keep up. At 12.1 ms per transaction, two cores do 49,586
+transactions per 600-second block, which lands almost exactly on the 49,443 the
+DA ceiling allows. Two cores and the data budget run out at the same moment,
+which is a coincidence of this moment rather than a design, and it means neither
+side has headroom: anything that raises DA capacity needs proving hardware
+behind it. That is the case for phase 3.
 
 ## 8. Phase 2 spec, and three things the measurements changed
 
@@ -202,29 +205,29 @@ WOTS+ at w=4 on L2, and a binary Poseidon2 state tree keyed by a u32 account id.
 numbers below come from running it rather than from arithmetic on paper
 (`results/transfer-cost.txt`).
 
-**547 permutations per transfer**, at state depth 20 and key-tree depth 20:
+**595 permutations per transfer**, at state depth 32 and key-tree depth 20:
 
 | | perms |
 |---|---|
 | Transaction digest | 1 |
 | WOTS+ verify, circuit worst case | 438 |
 | WOTS+ key tree path | 20 |
-| State tree, sender | 44 |
-| State tree, recipient | 44 |
-| **Total** | **547** |
+| State tree, sender | 68 |
+| State tree, recipient | 68 |
+| **Total** | **595** |
 
-About 11 ms per transfer at the 20.3 microseconds per permutation measured in
+About 12 ms per transfer at the 20.3 microseconds per permutation measured in
 phase 0, which is conservative: that figure was taken with Poseidon2
 commitments, and phase 1 found BLAKE3 commitments roughly twice as fast.
 
 ### The signature is the circuit
 
-438 of 547 permutations, **80% of the cost, is verifying the one-time
-signature**. The state tree is 16%. Anything spent optimising the tree is
+438 of 595 permutations, **74% of the cost, is verifying the one-time
+signature**. The state tree is 23%. Anything spent optimising the tree is
 spent in the wrong place; the Winternitz chains are the circuit.
 
-That also settles w=4 for good: w=16 costs 1,086 permutations against 547, a
-2.0x penalty, to halve a signature that never reaches L1 anyway.
+That also settles w=4 for good: w=16 costs 1,134 permutations against 595, a
+1.9x penalty, to halve a signature that never reaches L1 anyway.
 
 ### Tree depth is nearly free, so take depth 32
 
@@ -240,12 +243,13 @@ Measured, that saving is **9%**:
 Four permutations per level, against 438 spent on the signature. For 9% a
 depth-32 tree makes the account id exactly a u32, which removes the range check
 the circuit would otherwise need on every id, removes the capacity ceiling, and
-removes a future migration. Worth taking.
+removes a future migration. Worth taking, and taken: depth 32 is now the default
+everywhere in this repository, and the 595 above is at that depth.
 
 ### The fee account is cheap enough to settle per transfer
 
-Crediting a fee account on every transfer costs a third leaf update, 44
-permutations, **8% more**. That is cheap enough not to bother accumulating fees
+Crediting a fee account on every transfer costs a third leaf update, 68
+permutations, **11% more**. That is cheap enough not to bother accumulating fees
 and settling once per batch, which would need its own accounting. The fee
 recipient is still an open protocol question (see [`FEE_ACCOUNT`]); the
 measurement just says the simple answer is affordable.

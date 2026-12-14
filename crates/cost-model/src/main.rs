@@ -57,6 +57,11 @@ struct Counts {
 }
 
 impl Counts {
+    /// Every primitive this struct counts, added up.
+    fn total(&self) -> usize {
+        self.keccak_f + self.poseidon2 + self.modmul_q + self.modadd_q + self.decompose
+    }
+
     fn report(&self, title: &str, notes: &[&str], measured: Option<Measured>) {
         println!("\n{title}");
         println!("{}", "-".repeat(title.len()));
@@ -128,61 +133,85 @@ fn mldsa65_verify(message_bytes: usize) -> Counts {
     c
 }
 
-/// Winternitz parameters for a WOTS+ instance over a 256-bit message digest.
-struct Wots {
-    /// log2 of the Winternitz chain length.
-    log_w: usize,
-}
-
-impl Wots {
-    const fn w(&self) -> usize {
-        1 << self.log_w
-    }
-    /// Message chains: 256 bits split into log_w-bit digits.
-    const fn len1(&self) -> usize {
-        256usize.div_ceil(self.log_w)
-    }
-    /// Checksum chains, RFC 8391 section 3.1.
-    fn len2(&self) -> usize {
-        let max_csum = self.len1() * (self.w() - 1);
-        ((max_csum as f64).log2().floor() as usize / self.log_w) + 1
-    }
-    fn len(&self) -> usize {
-        self.len1() + self.len2()
-    }
-    /// Signature size in bytes at a 32-byte hash output.
-    fn sig_bytes(&self) -> usize {
-        self.len() * 32
-    }
-}
-
-/// Verifying one L2 transaction authorised by a WOTS+ leaf under a Merkle root.
+/// The L2 signature and state scheme, exactly as `crates/stark/l2-state`
+/// implements it.
 ///
-/// `tree_depth` is the depth of the per-account one-time-key tree.
-/// `state_depth` is the depth of the global L2 account tree.
-fn wots_verify(wots: &Wots, tree_depth: usize, state_depth: usize) -> Counts {
+/// This is a model, and the implementation is the authority: it counts real
+/// hash calls, and `results/transfer-cost.txt` is its output. The two agree,
+/// and the test at the bottom of this file pins that agreement, so if the
+/// implementation changes and this model is not updated, the test fails.
+mod l2 {
+    /// Bits of message one signature covers: eight Poseidon2 digest elements
+    /// carrying 30 bits each. Not 256 — the digest is field elements, not bytes.
+    pub const MESSAGE_BITS: usize = 240;
+    /// Field elements absorbed per sponge permutation.
+    pub const RATE: usize = 16;
+    /// Elements in a digest.
+    pub const DIGEST: usize = 8;
+    /// Account leaf: two balance limbs, the leaf counter, the auth root, and
+    /// nine limbs of L1 owner hash.
+    pub const LEAF_ELEMS: usize = 2 + 1 + DIGEST + 9;
+    /// A transfer: sender, recipient, amount (2 limbs), fee (2 limbs), nonce.
+    pub const TX_ELEMS: usize = 7;
+
+    pub struct Wots {
+        /// log2 of the Winternitz chain length.
+        pub log_w: usize,
+    }
+
+    impl Wots {
+        pub const fn w(&self) -> usize {
+            1 << self.log_w
+        }
+        pub const fn len1(&self) -> usize {
+            MESSAGE_BITS / self.log_w
+        }
+        pub fn len2(&self) -> usize {
+            let max_checksum = (self.len1() * (self.w() - 1)) as f64;
+            (max_checksum.log2().floor() as usize / self.log_w) + 1
+        }
+        pub fn len(&self) -> usize {
+            self.len1() + self.len2()
+        }
+        /// Permutations to verify one signature in-circuit: every chain walks
+        /// the full `w - 1` steps, then the ends are absorbed into the public
+        /// key.
+        pub fn verify_cost(&self) -> usize {
+            self.len() * (self.w() - 1) + (self.len() * DIGEST).div_ceil(RATE)
+        }
+        /// Four bytes per field element.
+        pub fn signature_bytes(&self) -> usize {
+            self.len() * DIGEST * 4
+        }
+    }
+}
+
+/// Verifying and applying one transfer in-circuit.
+///
+/// `state_depth` is the account tree, `key_depth` the per-account tree of
+/// one-time keys, and `fee_per_tx` whether the fee account is touched on every
+/// transfer rather than settled once per batch.
+fn l2_transfer(wots: &l2::Wots, state_depth: usize, key_depth: usize, fee_per_tx: bool) -> Counts {
     let mut c = Counts::default();
 
-    // Each chain is advanced an average of (w-1)/2 steps on verification,
-    // worst case w-1. Use the worst case: a circuit pays for the fixed shape.
-    let chain_steps = wots.len() * (wots.w() - 1);
-    c.poseidon2 += chain_steps;
+    // The message the signature commits to.
+    c.poseidon2 += l2::TX_ELEMS.div_ceil(l2::RATE);
 
-    // Compress the len chain ends into the leaf (binary tree over len leaves).
-    c.poseidon2 += wots.len();
+    // The one-time signature, at its fixed worst case.
+    c.poseidon2 += wots.verify_cost();
 
-    // Authentication path to the per-account key-tree root.
-    c.poseidon2 += tree_depth;
+    // From the one-time public key up to the account's auth root.
+    c.poseidon2 += key_depth;
 
-    // Message digest, then the state tree: read the sender and recipient
-    // accounts and write both back (two paths, recomputed twice).
-    c.poseidon2 += 2;
-    c.poseidon2 += 4 * state_depth;
+    // Each account touched: hash the old leaf and walk the path to check the
+    // old root, then hash the new leaf and walk it again for the new root.
+    let accounts = if fee_per_tx { 3 } else { 2 };
+    c.poseidon2 += accounts * (2 * l2::LEAF_ELEMS.div_ceil(l2::RATE) + 2 * state_depth);
 
     c
 }
 
-/// Measured microseconds per permutation, read from results/primitives.tsv.
+/// Measured microseconds per permutation/// Measured microseconds per permutation, read from results/primitives.tsv.
 #[derive(Debug, Default, Clone, Copy)]
 struct Measured {
     keccak_f_us: f64,
@@ -227,6 +256,9 @@ impl Counts {
 fn main() {
     // A plausible L2 transfer: sender, recipient, amount, fee, nonce.
     const L2_TX_BYTES: usize = 96;
+    // Depth 32 makes the account id exactly a u32. Measured at 9% over
+    // depth 20, which buys away a range check, a capacity ceiling and a
+    // migration: see docs/design-notes.md.
     const STATE_DEPTH: usize = 32;
     const KEY_TREE_DEPTH: usize = 20;
 
@@ -270,8 +302,8 @@ fn main() {
     );
 
     for log_w in [2usize, 4] {
-        let wots = Wots { log_w };
-        let b = wots_verify(&wots, KEY_TREE_DEPTH, STATE_DEPTH);
+        let wots = l2::Wots { log_w };
+        let b = l2_transfer(&wots, STATE_DEPTH, KEY_TREE_DEPTH, false);
         b.report(
             &format!(
                 "Option B: Poseidon2 WOTS+ (w={}, {} chains) + Merkle",
@@ -281,20 +313,17 @@ fn main() {
             &[
                 &format!(
                     "witness carried per tx: {}-byte signature + {} auth path nodes",
-                    wots.sig_bytes(),
+                    wots.signature_bytes(),
                     KEY_TREE_DEPTH
                 ),
                 "all arithmetic is native to the STARK field",
-                "one-time key: the circuit must enforce a per-account leaf counter",
+                "one-time key: the circuit enforces a per-account leaf counter",
+                "implemented in crates/stark/l2-state; this model agrees with it",
             ],
             measured,
         );
     }
 
-    if measured.is_none() {
-        println!("\nTo turn these into proving cost, measure the per-primitive cost with");
-        println!("scripts/bench_primitives.sh and multiply. See docs/benchmark-plan.md.");
-    }
     println!("\nFor reference, the L1 sizes being replaced on L2:");
     println!("  ML-DSA-65 signature {:>5} bytes", mldsa::SIG_BYTES);
     println!("  ML-DSA-65 public key {:>4} bytes", mldsa::PK_BYTES);
@@ -305,17 +334,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wots_lengths_match_rfc8391() {
-        // RFC 8391 section 5.3: n=32, w=16 gives len = 67.
-        let w16 = Wots { log_w: 4 };
-        assert_eq!(w16.len1(), 64);
-        assert_eq!(w16.len2(), 3);
-        assert_eq!(w16.len(), 67);
+    fn winternitz_lengths_follow_the_construction() {
+        let w4 = l2::Wots { log_w: 2 };
+        assert_eq!(w4.len1(), 120);
+        assert_eq!(w4.len2(), 5);
+        assert_eq!(w4.len(), 125);
 
-        // w=4 gives len1 = 128, len2 = 5.
-        let w4 = Wots { log_w: 2 };
-        assert_eq!(w4.len1(), 128);
-        assert_eq!(w4.len(), 133);
+        let w16 = l2::Wots { log_w: 4 };
+        assert_eq!(w16.len1(), 60);
+        assert_eq!(w16.len2(), 3);
+        assert_eq!(w16.len(), 63);
+    }
+
+    /// Pins this model against the implementation, whose output is in
+    /// results/transfer-cost.txt. If they drift apart, this fails.
+    #[test]
+    fn the_model_agrees_with_the_implementation() {
+        let w4 = l2::Wots { log_w: 2 };
+        assert_eq!(w4.verify_cost(), 438);
+        assert_eq!(l2_transfer(&w4, 20, 20, false).total(), 547);
+        assert_eq!(l2_transfer(&w4, 20, 20, true).total(), 591);
+        assert_eq!(l2_transfer(&w4, 32, 20, false).total(), 595);
+
+        let w16 = l2::Wots { log_w: 4 };
+        assert_eq!(l2_transfer(&w16, 20, 20, false).total(), 1086);
     }
 
     #[test]

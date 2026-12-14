@@ -14,7 +14,7 @@ hash-based L2 signature is Poseidon2 and nothing else.
 
 **Result:** Keccak-f costs about 136x a Poseidon2 permutation on Mersenne31
 (2,757 µs vs 20.3 µs). Combined with the operation counts, option A costs at least
-441 ms per transaction in hashing alone against 13.8 ms for option B. See the
+441 ms per transaction in hashing alone against 12.1 ms for option B. See the
 README for the caveats; the most important is that option A's lattice arithmetic
 is not in that number.
 

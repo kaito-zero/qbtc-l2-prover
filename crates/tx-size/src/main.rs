@@ -120,13 +120,13 @@ fn throughput(l1_tx_bytes: usize) {
     }
 
     // Proving has to keep up with whatever DA allows.
-    println!("\nProving, at the measured 13.8 ms/tx on 2 cores:");
-    let per_block_2c = (BLOCK_SPACING_S / 0.0138) as usize;
+    println!("\nProving, at the measured 12.1 ms/tx on 2 cores:");
+    let per_block_2c = (BLOCK_SPACING_S / 0.0121) as usize;
     println!("  {per_block_2c} tx per 600 s block = {:.0} tx/s", per_block_2c as f64 / BLOCK_SPACING_S);
     let da_limited = (usable as f64 / (70.0 * 41.0 / 32.0)) as usize;
     println!(
         "  to fill the DA ceiling of {da_limited} tx/block needs {:.1} cores at that rate",
-        2.0 * da_limited as f64 * 0.0138 / BLOCK_SPACING_S
+        2.0 * da_limited as f64 * 0.0121 / BLOCK_SPACING_S
     );
     println!("\n  So DA and proving land within the same order of magnitude, and proving");
     println!("  is the side that needs more cores or a GPU. That is what phase 3 is for.");
