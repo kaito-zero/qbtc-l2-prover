@@ -1,0 +1,31 @@
+[package]
+name = "qbtc-l2-merkle-air"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A STARK over Poseidon2 Merkle paths: the QBTC L2 exit circuit"
+
+[dependencies]
+qbtc-l2-state = { path = "../l2-state" }
+p3-air.workspace = true
+p3-blake3.workspace = true
+p3-challenger.workspace = true
+p3-commit.workspace = true
+p3-circle.workspace = true
+p3-dft.workspace = true
+p3-field.workspace = true
+p3-fri.workspace = true
+p3-matrix.workspace = true
+p3-merkle-tree.workspace = true
+p3-mersenne-31.workspace = true
+p3-poseidon2.workspace = true
+p3-symmetric.workspace = true
+p3-uni-stark.workspace = true
+clap.workspace = true
+postcard.workspace = true
+rand.workspace = true
+
+[[bin]]
+name = "exit-proof"
+path = "src/main.rs"

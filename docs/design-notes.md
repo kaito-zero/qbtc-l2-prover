@@ -276,71 +276,86 @@ so it can afford a much higher FRI blowup and far fewer queries than those
 benchmark parameters use, which trades proving time for proof size in exactly
 the direction this needs. Unmeasured so far; it belongs in phase 2.
 
-## 10. Exit proof size, measured on the real circuit
+## 10. Exit proof size, measured on the exit circuit
 
-Section 9 put proof size on the critical path for forced exits. The first pass
-measured it on the Keccak AIR, which is about 2,600 columns wide, and warned
-that a narrow exit circuit would be much smaller. It is: **135 KB rather than
-1.18 MB** at the same FRI parameters.
+This number has been measured twice. The first pass used the Keccak AIR, about
+2,600 columns wide, and put an exit at 374 KB. The second used the Poseidon2
+AIR as a proxy for a Merkle path — 300 columns, one permutation per row, but
+nothing tying the permutations into a path — and put it at 42.5 KB. The circuit
+now exists (`crates/stark/merkle-air`), so this section is the measurement
+rather than either estimate.
 
-An exit proves a Merkle path, which is one Poseidon2 permutation per level, so
-depth 32 is a 32-row trace of the Poseidon2 AIR over Mersenne31, 300 columns
-wide, committed with BLAKE3. Sweeping the FRI blowup against the query count at
-roughly constant soundness (`results/exit-proof-size.tsv`):
+An exit proves a Merkle path: one width-16 Poseidon2 permutation per level, so
+a depth-32 path is a 32-row trace. The path plumbing costs nine columns on top
+of the permutation's 300 — the running digest and the side bit — for 309.
 
-| log blowup | queries | prove | proof |
-|---|---|---|---|
-| 1 | 100 | 9 ms | 135 KB |
-| 2 | 50 | 15 ms | 74 KB |
-| 3 | 34 | 18 ms | 58 KB |
-| 4 | 25 | 26 ms | 48 KB |
-| 5 | 20 | 21 ms | 44 KB |
-| 8 | 13 | 53 ms | 41 KB |
+### The operating point
 
-Blowup 5 is the operating point: **44 KB in 21 milliseconds**. The curve is flat
-past that, so there is nothing to gain by grinding harder.
+FRI blowup against query count at roughly constant soundness, one exit
+(`results/exit-proof-size.tsv`):
 
-### Batching exits is worth 354x, not the 2x one might guess
+| log blowup | queries | prove | proof | exits per block |
+|---|---|---|---|---|
+| 1 | 100 | 9 ms | 139.6 KB | 31 |
+| 2 | 50 | 11 ms | 77.8 KB | 56 |
+| 3 | 34 | 9 ms | 60.6 KB | 72 |
+| 4 | 25 | 11 ms | 52.2 KB | 84 |
+| 5 | 20 | 15 ms | 46.8 KB | 93 |
+| 6 | 17 | 21 ms | 47.1 KB | 93 |
+| 8 | 13 | 60 ms | 44.0 KB | 99 |
 
-The argument in the previous revision was that one proof per exit does not scale
-and the circuit should take many exits at once. That was right, and the size of
-the effect is larger than it looked. Proving N exits in one trace
-(`results/exit-batching.tsv`, blowup 5, 20 queries):
+**Blowup 5 is the operating point: 46.8 KB in 15 ms.** Past it the curve is
+flat — blowup 8 buys 6% of the size for four times the proving time.
+
+### Batching, measured
+
+Proving N exits in one trace, at blowup 5 (`results/exit-batching.tsv`):
 
 | Exits | Rows | Prove | Proof | Per exit | Exits per 4.5 MB block |
 |---|---|---|---|---|---|
-| 1 | 32 | 0.02 s | 42.5 KB | 42.5 KB | 101 |
-| 4 | 128 | 0.03 s | 53.6 KB | 13.4 KB | 322 |
-| 32 | 1,024 | 0.19 s | 74.2 KB | 2.3 KB | 1,867 |
-| 256 | 8,192 | 1.64 s | 101.3 KB | 0.40 KB | 10,949 |
-| 1,024 | 32,768 | 8.20 s | 123.1 KB | 0.12 KB | 36,052 |
+| 1 | 32 | 0.01 s | 46.8 KB | 46.8 KB | 93 |
+| 4 | 128 | 0.03 s | 58.5 KB | 14.6 KB | 300 |
+| 32 | 1,024 | 0.19 s | 77.6 KB | 2.4 KB | 1,792 |
+| 256 | 8,192 | 2.08 s | 99.2 KB | 0.39 KB | 11,264 |
+| 1,024 | 32,768 | 8.75 s | 124.6 KB | 0.12 KB | 35,840 |
 
-A thousand-fold more exits cost **2.9x the proof**, because a FRI proof grows
+A thousand-fold more exits cost **2.7x the proof**, because a FRI proof grows
 with the logarithm of the trace length while the per-query column openings do
-not grow at all. Per exit that is 354 times cheaper.
+not grow at all. Per exit that is **384 times cheaper**.
 
-What it means for the case the feature exists for. A hundred thousand accounts
-leaving after a sequencer disappears:
+For the case the feature exists for — a hundred thousand accounts leaving after
+a sequencer disappears:
 
-- one proof per exit: 101 per block, 14,544 a day, **about seven days**
-- batched a thousand at a time: 36,052 per block, **three blocks, half an hour**
+- one proof per exit: 93 per block, 13,392 a day, **about seven and a half days**
+- batched a thousand at a time: 35,840 per block, **three blocks, half an hour**
 
-Seven days of a chain doing nothing but exits, with an exit timelock that would
-have to exceed it, against half an hour. And the proving cost is trivial either
-way: eight seconds for a thousand exits, on two cores.
+The exit circuit therefore has to accept a batch, and that has to be settled
+before the L1 verifier's interface is fixed in consensus. Anyone can aggregate:
+an exit proof asserts only that these accounts held these balances under this
+state root, so no trust and no coordination are needed, and whoever wants out
+has every reason to batch themselves with the queue.
 
-This is why the exit circuit has to accept a batch, and why it has to be
-specified before the L1 verifier's interface is fixed in consensus. Anyone can
-aggregate, since an exit proof asserts only that these accounts held these
-balances under this state root; no trust and no coordination are needed, and
-whoever wants out has every reason to batch themselves with the queue.
+### How close the proxy was
 
-### What is still an underestimate
+Within 10% on size and identical in shape:
 
-These are the Poseidon2 permutations alone. A real exit AIR adds columns for the
-path index bits, the running digest, and the account fields being claimed, plus
-the constraints tying them together. Against 300 columns of permutation that
-plumbing is small, but it is not nothing, and the number will move when the AIR
-exists. The ratios above will not: they come from how FRI scales, not from this
-particular circuit.
+| | proxy (Poseidon2 AIR) | exit circuit |
+|---|---|---|
+| one exit | 42.5 KB | 46.8 KB |
+| 1,024 exits | 123.1 KB | 124.6 KB |
+| per exit at 1,024 | 0.120 KB | 0.122 KB |
+| batching gain | 354x | 384x |
+
+The gap is the nine path columns, the eight public values and the path
+constraints. Worth recording because the ratios were the argument and the
+ratios held: they come from how FRI scales, not from the circuit.
+
+### What this still does not prove
+
+The AIR proves that the prover knows a leaf and a path to the public root. It
+does not bind that leaf to a particular account or withdrawal amount — the leaf
+is witness data. A real exit needs per-exit public data saying which account is
+leaving with how much, and the constraint tying it to the leaf being opened.
+That is the next increment, and it is cheap: the hashing is what costs, and the
+hashing is measured.
 

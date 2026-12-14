@@ -3,7 +3,7 @@
 # share a build cache and stay out of the root workspace, whose tests are fast.
 [workspace]
 resolver = "2"
-members = ["field-sweep", "l2-state"]
+members = ["field-sweep", "l2-state", "merkle-air"]
 
 [workspace.package]
 edition = "2021"

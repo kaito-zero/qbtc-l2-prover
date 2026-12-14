@@ -13,13 +13,13 @@
 use core::cell::Cell;
 
 use p3_field::PrimeCharacteristicRing;
-use p3_mersenne_31::{Mersenne31 as F, Poseidon2Mersenne31};
+use p3_mersenne_31::{
+    Mersenne31 as F, Poseidon2Mersenne31, default_mersenne31_poseidon2_16,
+    default_mersenne31_poseidon2_24,
+};
 use p3_symmetric::{
     CryptographicHasher, PaddingFreeSponge, PseudoCompressionFunction, TruncatedPermutation,
 };
-use rand::SeedableRng;
-use rand::rngs::SmallRng;
-
 /// Field elements in a digest.
 pub const DIGEST_ELEMS: usize = 8;
 /// Elements absorbed per width-24 permutation.
@@ -63,16 +63,17 @@ pub struct Hasher {
 }
 
 impl Hasher {
-    /// Round constants from a fixed seed. A real deployment draws these the way
-    /// the Poseidon2 specification prescribes; for costing, any fixed set does,
-    /// since the permutation count does not depend on them.
+    /// The canonical Mersenne31 round constants.
+    ///
+    /// These rather than a seeded set, because the AIR is built from the same
+    /// published constant arrays. A tree hashed under one set of constants and
+    /// an AIR constrained under another would each be self-consistent and prove
+    /// nothing about one another, and the mismatch would not show up until a
+    /// proof failed to verify against a real root.
     pub fn new() -> Self {
-        let mut rng = SmallRng::seed_from_u64(0x9b7c_4c5a_1122_3344);
-        let perm16 = Perm16::new_from_rng_128(&mut rng);
-        let perm24 = Perm24::new_from_rng_128(&mut rng);
         Self {
-            sponge: Sponge::new(perm24),
-            compress: Compress::new(perm16),
+            sponge: Sponge::new(default_mersenne31_poseidon2_24()),
+            compress: Compress::new(default_mersenne31_poseidon2_16()),
             counts: Cell::new(Counts::default()),
         }
     }

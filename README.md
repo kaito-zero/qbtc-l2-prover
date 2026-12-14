@@ -144,27 +144,38 @@ saving is not worth those three costs.
 **Crediting a fee account on every transfer costs 11%**, so fees need no batch
 accounting. Who receives them is still open.
 
-## Fourth result: an exit proof is 44 KB, and batching is worth 354x
+## Fourth result: the exit circuit, and what batching is worth
 
-An exit proves a Merkle path: one Poseidon2 permutation per level, so depth 32
-is a 32-row trace, 300 columns wide, committed with BLAKE3. At a FRI blowup of 5
-that is **44 KB in 21 ms** (`results/exit-proof-size.tsv`) — not the 1.18 MB the
-first pass suggested, which was measured on the 2,600-column Keccak AIR.
+`crates/stark/merkle-air` is an AIR over Poseidon2 Merkle paths — the hashing
+half of a forced exit, and the first thing here that proves a statement about L2
+state rather than costing one. One row is one level: a width-16 permutation
+compressing the running digest and a sibling, with the side bit constrained and
+each level's output chained into the next. Every path in a batch is checked
+against one public root.
 
-Proving many exits in one trace costs almost nothing extra
-(`results/exit-batching.tsv`):
+Its tests run against the state implementation rather than against themselves: a
+trace built from a real tree's paths has to end at that tree's real root, and
+paths from two different trees must not batch together.
+
+At a FRI blowup of 5 a single depth-32 exit is **46.8 KB in 15 ms**
+(`results/exit-proof-size.tsv`). Batching (`results/exit-batching.tsv`):
 
 | Exits | Proof | Per exit | Exits per block |
 |---|---|---|---|
-| 1 | 42.5 KB | 42.5 KB | 101 |
-| 32 | 74.2 KB | 2.3 KB | 1,867 |
-| 1,024 | 123.1 KB | 0.12 KB | 36,052 |
+| 1 | 46.8 KB | 46.8 KB | 93 |
+| 32 | 77.6 KB | 2.4 KB | 1,792 |
+| 1,024 | 124.6 KB | 0.12 KB | 35,840 |
 
-A thousand-fold more exits cost 2.9x the proof, because FRI grows with the log
-of the trace length. For the case this feature exists for — a hundred thousand
-accounts leaving after a sequencer disappears — that is **seven days against
+A thousand-fold more exits cost 2.7x the proof, because FRI grows with the log
+of the trace length while per-query openings do not grow at all — 384x cheaper
+per exit. For the case this feature exists for — a hundred thousand accounts
+leaving after a sequencer disappears — that is **seven and a half days against
 half an hour**. The exit circuit has to take a batch, and it has to be specified
 before the L1 verifier's interface is frozen in consensus.
+
+What it does not yet prove: that a path's leaf is a particular account leaving
+with a particular amount. The leaf is witness data; binding it needs per-exit
+public data and is the next increment.
 
 Details and the two spec questions this leaves are in `docs/design-notes.md`.
 

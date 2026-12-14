@@ -1,6 +1,12 @@
-date	field	pcs	ext_degree	merkle_hash	objective	log_trace_len	log_blowup	num_queries	permutations	prove_s	us_per_perm	proof_bytes
-2026-12-14	mersenne-31	circle	3	blake-3	poseidon2	5	5	20	32	0.017	521.3	43517
-2026-12-14	mersenne-31	circle	3	blake-3	poseidon2	7	5	20	128	0.026	203.4	54933
-2026-12-14	mersenne-31	circle	3	blake-3	poseidon2	10	5	20	1024	0.188	183.8	76025
-2026-12-14	mersenne-31	circle	3	blake-3	poseidon2	13	5	20	8192	1.638	200.0	103741
-2026-12-14	mersenne-31	circle	3	blake-3	poseidon2	15	5	20	32768	8.199	250.2	126101
+depth	exits	rows	log_blowup	num_queries	prove_s	proof_bytes	kb_per_exit	per_block
+32	1	32	5	20	0.011	47895	46.772	93
+32	2	64	5	20	0.015	54914	26.813	162
+32	4	128	5	20	0.031	59855	14.613	300
+32	8	256	5	20	0.048	61498	7.507	584
+32	16	512	5	20	0.087	70695	4.315	1008
+32	32	1024	5	20	0.194	79411	2.423	1792
+32	64	2048	5	20	0.459	86943	1.327	3264
+32	128	4096	5	20	0.929	97899	0.747	5760
+32	256	8192	5	20	2.077	101558	0.387	11264
+32	512	16384	5	20	3.896	117507	0.224	19456
+32	1024	32768	5	20	8.749	127599	0.122	35840
