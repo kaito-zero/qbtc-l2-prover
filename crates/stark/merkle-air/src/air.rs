@@ -17,28 +17,13 @@
 //! markers are periodic with the exit as their period, so the exit has to be a
 //! power of two rows. That is what sets the tree depth at thirty.
 //!
-//! The permutation constraints are written out rather than reused from
-//! `p3-poseidon2-air`, whose `eval` is `pub(crate)`: the only entry point is its
-//! own `Air::eval`, which assumes the permutation owns the whole row. That
-//! crate is also deprecated as of 0.9.0.
-
-use alloc_free::*;
 
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
-use p3_field::{Dup, PrimeCharacteristicRing};
-use p3_mersenne_31::{
-    GenericPoseidon2LinearLayersMersenne31 as LinearLayers, MERSENNE31_POSEIDON2_RC_16_EXTERNAL_FINAL,
-    MERSENNE31_POSEIDON2_RC_16_EXTERNAL_INITIAL, MERSENNE31_POSEIDON2_RC_16_INTERNAL,
-    Mersenne31 as F,
-};
-use p3_poseidon2::GenericPoseidon2LinearLayers;
+use p3_field::PrimeCharacteristicRing;
+use p3_mersenne_31::Mersenne31 as F;
 
 use crate::columns::*;
-
-mod alloc_free {
-    pub use std::vec;
-    pub use std::vec::Vec;
-}
+use crate::perm;
 
 /// Proves a batch of forced exits against one public state root, binding each
 /// to a public digest over the exit list.
@@ -152,7 +137,7 @@ impl<AB: AirBuilder<F = F>> Air<AB> for MerklePathAir {
         let out = |row: &[AB::Var], i: usize| -> AB::Expr { row[output() + i].into() };
 
         // Every row runs an honest permutation, whatever kind of row it is.
-        eval_permutation(builder, &local);
+        perm::eval(builder, &local, PERM);
 
         let bit: AB::Expr = local[BIT].into();
         builder.assert_bool(bit.clone());
@@ -267,93 +252,4 @@ impl<AB: AirBuilder<F = F>> Air<AB> for MerklePathAir {
             last.assert_zero(out(&local, i) - exit_digest[i].clone());
         }
     }
-}
-
-/// Constrain the row's permutation columns to be an honest Poseidon2 width-16
-/// permutation of its `INPUTS`.
-fn eval_permutation<AB: AirBuilder<F = F>>(builder: &mut AB, local: &[AB::Var]) {
-    let mut state: [AB::Expr; WIDTH] =
-        core::array::from_fn(|i| local[INPUTS + i].into());
-
-    LinearLayers::external_linear_layer(&mut state);
-
-    for round in 0..HALF_FULL_ROUNDS {
-        eval_full_round(
-            builder,
-            local,
-            &mut state,
-            beginning_full_round(round),
-            &MERSENNE31_POSEIDON2_RC_16_EXTERNAL_INITIAL[round],
-        );
-    }
-    for round in 0..PARTIAL_ROUNDS {
-        eval_partial_round(
-            builder,
-            local,
-            &mut state,
-            partial_round(round),
-            MERSENNE31_POSEIDON2_RC_16_INTERNAL[round],
-        );
-    }
-    for round in 0..HALF_FULL_ROUNDS {
-        eval_full_round(
-            builder,
-            local,
-            &mut state,
-            ending_full_round(round),
-            &MERSENNE31_POSEIDON2_RC_16_EXTERNAL_FINAL[round],
-        );
-    }
-}
-
-/// A full round: add the round constant to every element, apply the S-box to
-/// every element, mix with the external matrix, and commit the result.
-fn eval_full_round<AB: AirBuilder<F = F>>(
-    builder: &mut AB,
-    local: &[AB::Var],
-    state: &mut [AB::Expr; WIDTH],
-    base: usize,
-    constants: &[F; WIDTH],
-) {
-    for (i, s) in state.iter_mut().enumerate() {
-        *s += constants[i].dup();
-        eval_sbox(builder, local[full_round_sbox(base, i)], s);
-    }
-    LinearLayers::external_linear_layer(state);
-    // Committing the post row keeps the next round's constraints degree 3
-    // rather than compounding across rounds.
-    for (i, s) in state.iter_mut().enumerate() {
-        let post: AB::Expr = local[full_round_post(base) + i].into();
-        builder.assert_eq(s.clone(), post.clone());
-        *s = post;
-    }
-}
-
-/// A partial round: the S-box applies to the first element only, then the
-/// internal matrix mixes the state.
-fn eval_partial_round<AB: AirBuilder<F = F>>(
-    builder: &mut AB,
-    local: &[AB::Var],
-    state: &mut [AB::Expr; WIDTH],
-    base: usize,
-    constant: F,
-) {
-    state[0] += constant.dup();
-    eval_sbox(builder, local[partial_round_sbox(base)], &mut state[0]);
-    let post: AB::Expr = local[partial_round_post_sbox(base)].into();
-    builder.assert_eq(state[0].clone(), post.clone());
-    state[0] = post;
-    LinearLayers::internal_linear_layer(state);
-}
-
-/// `x^5`, as `x^3 * x^2` with `x^3` committed.
-///
-/// Written directly for `(5, 1)` rather than matching over every supported
-/// `(degree, registers)` pair, since Mersenne31 has one S-box degree and this
-/// AIR fixes the register count.
-fn eval_sbox<AB: AirBuilder<F = F>>(builder: &mut AB, register: AB::Var, x: &mut AB::Expr) {
-    let committed_cube: AB::Expr = register.into();
-    let square = x.square();
-    builder.assert_eq(committed_cube.clone(), square.clone() * x.clone());
-    *x = committed_cube * square;
 }

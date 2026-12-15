@@ -179,6 +179,43 @@ leaving after a sequencer disappears — that is **eight days against half an
 hour**. The exit circuit has to take a batch, and it has to be specified before
 the L1 verifier's interface is frozen in consensus.
 
+## Fifth result: the WOTS+ chains, and what a transfer batch costs
+
+A transfer spends about 500 of its ~590 permutations verifying one signature,
+375 of them hash-chain steps. The `chain` module proves them: one chain is four
+rows — three steps and a fold — and with the chain count rounded up to 128 that
+is 512 rows holding 500 permutations, a power of two with almost nothing wasted.
+Its tests check the trace against the reference implementation: a real
+signature's trace has to reach the public key the reference derived from the
+seed.
+
+Two things fell out of building it. Chain steps were using the width-24 sponge
+when nine elements fit a width-16 compression at the same permutation count;
+width 24 needs 452 trace columns against 300, and the switch cut a transfer's
+trace area 23%. And the public key is now a chain of compressions rather than a
+sponge: the sponge needs 63 permutations against 128, but an AIR pays for a
+permutation width in columns on *every* row, so carrying both widths would be
+780 columns over 512 rows against 318. **In a circuit, pick the permutation
+width you already have, even at a worse permutation count.**
+
+Batched (`results/signature-batching.tsv`):
+
+| Signatures | Prove | Proof | Per signature |
+|---|---|---|---|
+| 1 | 0.10 s | 73.3 KB | 73.3 KB |
+| 32 | 5.83 s | 113.0 KB | 3.5 KB |
+| 128 | 22.06 s | 136.0 KB | 1.06 KB |
+
+Against the 30-71 bytes of data a transfer costs on L1, the proof is fifteen
+times the data it proves at 128 transfers, and falls to the data's own size at
+somewhere near two thousand. Past that it is a rounding error — a block-filling
+batch of 49,443 would carry perhaps 200 KB of proof against 4.3 MB of data.
+Filling such a block takes about **28 cores for the chains, 36 for whole
+transfers**, at the chain's 600-second spacing: an ordinary server.
+
+Still witness-only on the digits. Tying them to the message digest needs the
+240 bits decomposed and the checksum recomputed, in a region of its own.
+
 Details and the two spec questions this leaves are in `docs/design-notes.md`.
 
 ## Layout

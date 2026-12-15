@@ -1,34 +1,13 @@
-//! Column layout for the Merkle path AIR.
+//! Column layout for the exit circuit.
 //!
-//! One row is one level of one path: a single width-16 Poseidon2 permutation
-//! compressing the running digest and a sibling into the digest one level up.
-//!
+//! One row is one width-16 Poseidon2 permutation plus the plumbing around it.
 //! The layout is flat rather than a `#[repr(C)]` struct, because the AIR has to
 //! name individual column indices to the prover (`main_next_row_columns`) and a
 //! struct view would make those indices implicit.
 
-/// Field elements in a digest. Matches `l2_state::hash::DIGEST_ELEMS`.
-pub const DIGEST: usize = 8;
+pub use crate::perm::{DIGEST, WIDTH};
 
-/// Permutation width. Two digests in, eight elements of the result kept.
-pub const WIDTH: usize = 16;
-
-/// Mersenne31's Poseidon2 S-box is x^5.
-pub const SBOX_DEGREE: u64 = 5;
-
-/// One committed intermediate per S-box, which caps the constraint degree at 3.
-///
-/// With no register the S-box constraint would be degree 5 and the quotient
-/// domain would have to be four times the trace rather than twice.
-pub const SBOX_REGISTERS: usize = 1;
-
-/// Full rounds at each end of the permutation.
-pub const HALF_FULL_ROUNDS: usize = 4;
-
-/// Partial rounds between them, for width 16.
-pub const PARTIAL_ROUNDS: usize = 14;
-
-/// Rows one exit occupies: a record row, `PATH_LEVELS` path rows, and an
+/// Rows one exit occupies: a record row, [`PATH_LEVELS`] path rows, and an
 /// accumulator row.
 ///
 /// The trace height has to be a power of two and the row-kind markers are
@@ -76,76 +55,20 @@ pub const ACC: usize = RECORD + DIGEST;
 /// Where the permutation's own columns start.
 pub const PERM: usize = ACC + DIGEST;
 
-/// Cells one full round commits: an S-box register per element, then the state
-/// after the round.
-const FULL_ROUND_CELLS: usize = WIDTH * SBOX_REGISTERS + WIDTH;
-
-/// Cells one partial round commits: the S-box register for the first element,
-/// then that element after the S-box.
-const PARTIAL_ROUND_CELLS: usize = SBOX_REGISTERS + 1;
-
-/// Permutation inputs: the two digests being compressed, in order.
+/// The permutation's inputs.
 pub const INPUTS: usize = PERM;
 
-const BEGINNING: usize = INPUTS + WIDTH;
-const PARTIAL: usize = BEGINNING + HALF_FULL_ROUNDS * FULL_ROUND_CELLS;
-const ENDING: usize = PARTIAL + PARTIAL_ROUNDS * PARTIAL_ROUND_CELLS;
-
 /// Total columns.
-pub const WIDTH_COLS: usize = ENDING + HALF_FULL_ROUNDS * FULL_ROUND_CELLS;
+pub const WIDTH_COLS: usize = PERM + crate::perm::COLUMNS;
 
-/// First column of the given beginning full round.
-pub const fn beginning_full_round(round: usize) -> usize {
-    BEGINNING + round * FULL_ROUND_CELLS
-}
-
-/// First column of the given ending full round.
-pub const fn ending_full_round(round: usize) -> usize {
-    ENDING + round * FULL_ROUND_CELLS
-}
-
-/// First column of the given partial round.
-pub const fn partial_round(round: usize) -> usize {
-    PARTIAL + round * PARTIAL_ROUND_CELLS
-}
-
-/// The S-box register of element `i` within a full round starting at `base`.
-pub const fn full_round_sbox(base: usize, i: usize) -> usize {
-    base + i * SBOX_REGISTERS
-}
-
-/// The state after a full round starting at `base`.
-pub const fn full_round_post(base: usize) -> usize {
-    base + WIDTH * SBOX_REGISTERS
-}
-
-/// The S-box register of a partial round starting at `base`.
-pub const fn partial_round_sbox(base: usize) -> usize {
-    base
-}
-
-/// The first state element after a partial round's S-box.
-pub const fn partial_round_post_sbox(base: usize) -> usize {
-    base + SBOX_REGISTERS
-}
-
-/// The permutation output kept as the digest one level up: the first `DIGEST`
-/// elements of the state after the last ending full round.
+/// The digest this row's permutation produced.
 pub const fn output() -> usize {
-    full_round_post(ending_full_round(HALF_FULL_ROUNDS - 1))
+    crate::perm::output(PERM)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The permutation's own columns must come to the 300 the field sweep
-    /// measured a proof over, or the proof sizes in `results/` describe a
-    /// different circuit from this one.
-    #[test]
-    fn the_permutation_occupies_three_hundred_columns() {
-        assert_eq!(WIDTH_COLS - PERM, 300);
-    }
 
     /// Twenty-six columns of plumbing on top of the permutation: the running
     /// digest, the side bit, the remaining index, this exit's record and the
@@ -166,25 +89,9 @@ mod tests {
         assert_eq!(PATH_LEVELS, 30);
     }
 
-    /// Every region is disjoint and the regions tile the row exactly.
+    /// The output sits inside the row.
     #[test]
-    fn the_regions_tile_the_row() {
-        let mut edges = vec![CUR, BIT, IDX, RECORD, ACC, INPUTS];
-        for r in 0..HALF_FULL_ROUNDS {
-            edges.push(beginning_full_round(r));
-            edges.push(ending_full_round(r));
-        }
-        for r in 0..PARTIAL_ROUNDS {
-            edges.push(partial_round(r));
-        }
-        edges.sort_unstable();
-        edges.dedup();
-        // One edge per region: the plumbing groups, the inputs, and every round.
-        assert_eq!(
-            edges.len(),
-            6 + 2 * HALF_FULL_ROUNDS + PARTIAL_ROUNDS,
-            "two regions share a start column"
-        );
+    fn the_output_is_within_the_row() {
         assert!(output() + DIGEST <= WIDTH_COLS);
     }
 }

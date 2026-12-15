@@ -393,3 +393,99 @@ more cheaply from the published list:
   not interpret it. L1 reads the balance and the owner's public key hash out of
   the leaf preimage, which the exit list carries.
 
+## 11. The WOTS+ chain circuit, and what a transfer batch costs
+
+A transfer spends about 500 of its ~590 permutations inside one signature
+verification, and 375 of those are hash-chain steps. `crates/stark/merkle-air`'s
+`chain` module proves them.
+
+### Shape
+
+One chain is four rows: three steps, then a row folding the chain's end into a
+running digest over all the ends. With the chain count rounded up from the
+scheme's 125 to 128, that is **512 rows holding 500 permutations** — a power of
+two with nothing wasted but the twelve rows of the three padding chains. The
+rounding costs nine permutations and 96 signature bytes, against a preprocessed
+column on every row marking where the real chains stop.
+
+Verification walks each chain from the position its digit names to the end, so
+the step count varies with the digit while the trace's shape cannot. Every chain
+gets all three step rows and a per-row flag says whether that step applies:
+`v_{j+1} = active_j ? step(v_j, tweak) : v_j`. The flags are constrained to rise
+once and not fall, so the applied steps are the contiguous tail `digit..w-1` the
+scheme defines rather than any subset of three. The digit is
+`(w - 1) - sum(active)`.
+
+The tweak is `(chain << 8) | step`, which a chain counter column and the step
+marker supply as a linear expression — no preprocessed column, and no lookup.
+
+318 columns, against the exit circuit's 326.
+
+### Everything in the circuit is now width 16
+
+Two changes fell out of building this, both worth more than they look.
+
+**Chain steps were using the width-24 sponge.** A step hashes nine elements, the
+digest being walked and a tweak, which fits either permutation and costs one of
+either. But a width-24 permutation needs **452 trace columns against width 16's
+300** — eight more S-boxes in every full round and eight more partial rounds.
+Weighted by trace columns, a transfer fell from 813 width-16-equivalent
+permutations to 623, a **23% cut in trace area for the same permutation count**.
+
+**The public key is now a chain of compressions, not a sponge.** Absorbing the
+128 chain ends into one width-24 sponge is 63 permutations against 128
+compressions, so in isolation the sponge wins by 8%. In an AIR it loses badly,
+because an AIR pays for a permutation width in columns on *every* row, not only
+the rows that use it. A single AIR carrying both widths is about 780 columns
+over 512 rows; carrying one is 318 over 512, **two and a half times less trace
+area**. The alternative — a second table and a lookup argument tying it to this
+one — is a lot of machinery to save 8%.
+
+The general rule, which was not obvious before measuring: **in a circuit, pick
+the permutation width you already have, even at a worse permutation count.**
+
+### What a batch costs
+
+Proving N signatures' chains in one trace, at blowup 5
+(`results/signature-batching.tsv`):
+
+| Signatures | Rows | Prove | Proof | Per signature |
+|---|---|---|---|---|
+| 1 | 512 | 0.10 s | 73.3 KB | 73.3 KB |
+| 8 | 4,096 | 1.16 s | 97.0 KB | 12.1 KB |
+| 32 | 16,384 | 5.83 s | 113.0 KB | 3.5 KB |
+| 128 | 65,536 | 22.06 s | 136.0 KB | **1.06 KB** |
+
+The same logarithmic growth as the exits: 128 times the work is 1.9 times the
+proof.
+
+### Where the proof stops dominating
+
+Section 8 measured L2 transfer data at 30 to 71 bytes each, which is what sets
+the 49,443 transfers a 4.5 MB block holds. Against that, the proof costs 1.06 KB
+per transfer at 128 — fifteen times the data it is proving. Each doubling roughly
+halves it, so the proof falls to the data's own size at **somewhere near two
+thousand transfers in a batch**, and past that it is a rounding error: a
+block-filling batch of 49,443 would carry a proof of perhaps 200 KB against 4.3 MB
+of transfer data, about 4%.
+
+So batches have to be large, and not for the reason usually given. The proof is
+not expensive because proving is expensive; it is expensive *per transfer* only
+until the batch is big enough to amortise a fixed ~70 KB.
+
+### What a sequencer needs
+
+128 signatures took 22 seconds on two cores, so 0.345 core-seconds a transfer for
+the chains. Filling a 4.5 MB block is 49,443 transfers, or about 4.7 core-hours.
+At the chain's 600-second spacing that is **28 cores for the chains alone, and
+closer to 36 for a whole transfer** — an ordinary server, not a cluster. Worth
+knowing before anyone concludes the sequencer needs exotic hardware.
+
+### What this does not yet prove
+
+The digits are witness data. Tying them to the public message digest needs the
+message's 240 bits decomposed and the checksum recomputed, which does not fit the
+four-rows-per-chain shape and wants a region of its own — the trace would go to
+1,024 rows a signature. Until that exists this AIR proves that *some* digits walk
+the signature to the public key: the chain machinery, measured, but not yet a
+signature check.

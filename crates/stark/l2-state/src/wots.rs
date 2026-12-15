@@ -9,7 +9,7 @@
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
 use p3_mersenne_31::Mersenne31 as F;
 
-use crate::hash::{Counts, DIGEST_ELEMS, Digest, Hasher, RATE};
+use crate::hash::{Counts, DIGEST_ELEMS, Digest, Hasher};
 use crate::limbs::LIMB_BITS;
 
 /// Bits of message a signature covers: eight digest elements of 30 bits.
@@ -46,6 +46,19 @@ impl Wots {
         self.len1() + self.len2()
     }
 
+    /// Chains the circuit actually walks: [`Self::len`] rounded up to a power
+    /// of two.
+    ///
+    /// A chain is `w - 1` step rows plus one row folding its end into the
+    /// public key digest, so the rows per chain are a power of two and the
+    /// trace height is too only if the chain count is. Rounding up costs a few
+    /// permutations and a few signature bytes; the alternative is a
+    /// preprocessed column marking where the real chains stop, on every row.
+    /// The extra chains carry no digit and are always walked their full length.
+    pub fn circuit_chains(&self) -> usize {
+        self.len().next_power_of_two()
+    }
+
     /// Read bit `n` of the message, where the digest's eight elements are read
     /// low element first and each contributes [`LIMB_BITS`] bits.
     fn bit(digest: &Digest, n: u32) -> u32 {
@@ -76,6 +89,17 @@ impl Wots {
         out
     }
 
+    /// The digits the circuit works from: [`Self::digits`] padded with zeros to
+    /// [`Self::circuit_chains`].
+    ///
+    /// A zero digit means the chain is walked its full length, which is what
+    /// the padding chains do.
+    pub fn circuit_digits(&self, digest: &Digest) -> Vec<u8> {
+        let mut out = self.digits(digest);
+        out.resize(self.circuit_chains(), 0);
+        out
+    }
+
     /// Walk a chain `steps` times, tweaked by the chain index and the position
     /// so that no two hash calls in the scheme share an input.
     fn walk(&self, h: &Hasher, mut x: Digest, chain: usize, from: u8, steps: u8) -> Digest {
@@ -96,7 +120,7 @@ impl Wots {
     /// The public key: every chain walked to its end, then absorbed into one
     /// digest.
     pub fn public_key(&self, h: &Hasher, seed: Digest) -> Digest {
-        let ends: Vec<Digest> = (0..self.len())
+        let ends: Vec<Digest> = (0..self.circuit_chains())
             .map(|i| {
                 let sk = self.secret(h, seed, i);
                 self.walk(h, sk, i, 0, (self.w() - 1) as u8)
@@ -105,16 +129,28 @@ impl Wots {
         self.compress_ends(h, &ends)
     }
 
-    /// Absorb the chain ends into the public key digest.
+    /// Fold the chain ends into the public key digest.
+    ///
+    /// A chain of width-16 compressions rather than one width-24 sponge
+    /// absorbing all the ends. The sponge needs fewer permutations — 63 against
+    /// 128 — but an AIR pays for a permutation width in columns on *every* row,
+    /// not only the rows that use it, and width 24 is 452 columns against width
+    /// 16's 300. A single AIR carrying both widths would be about 780 columns
+    /// over 512 rows; carrying one is 318 over 512, which is two and a half
+    /// times less trace area. The alternative is a second table and a lookup
+    /// argument to tie it to this one, which is a lot of machinery to save 8%.
     fn compress_ends(&self, h: &Hasher, ends: &[Digest]) -> Digest {
-        let flat: Vec<F> = ends.iter().flatten().copied().collect();
-        h.hash(&flat)
+        let mut acc = [F::ZERO; DIGEST_ELEMS];
+        for end in ends {
+            acc = h.compress(acc, *end);
+        }
+        acc
     }
 
     /// Sign: stop each chain at its digit.
     pub fn sign(&self, h: &Hasher, seed: Digest, message: &Digest) -> Vec<Digest> {
-        let digits = self.digits(message);
-        (0..self.len())
+        let digits = self.circuit_digits(message);
+        (0..self.circuit_chains())
             .map(|i| {
                 let sk = self.secret(h, seed, i);
                 self.walk(h, sk, i, 0, digits[i])
@@ -128,7 +164,7 @@ impl Wots {
     /// shape of the trace cannot depend on the digits. [`verify_circuit_cost`]
     /// reports that fixed cost; this function does the real, cheaper walk.
     pub fn verify(&self, h: &Hasher, signature: &[Digest], message: &Digest) -> Digest {
-        let digits = self.digits(message);
+        let digits = self.circuit_digits(message);
         let ends: Vec<Digest> = signature
             .iter()
             .enumerate()
@@ -143,9 +179,7 @@ impl Wots {
     /// Permutations a circuit spends verifying one signature, where every chain
     /// costs the full `w - 1` steps whatever its digit.
     pub fn verify_circuit_cost(&self) -> usize {
-        let chain_steps = self.len() * (self.w() - 1);
-        let compression = (self.len() * DIGEST_ELEMS).div_ceil(crate::hash::RATE);
-        chain_steps + compression
+        self.verify_circuit_counts().total()
     }
 
     /// The same, split by permutation width.
@@ -155,15 +189,16 @@ impl Wots {
     /// the two cost different numbers of trace columns — see
     /// [`Counts::weighted`].
     pub fn verify_circuit_counts(&self) -> Counts {
+        let chains = self.circuit_chains();
         Counts {
-            sponge: (self.len() * DIGEST_ELEMS).div_ceil(RATE),
-            compress: self.len() * (self.w() - 1),
+            sponge: 0,
+            compress: chains * (self.w() - 1) + chains,
         }
     }
 
     /// Bytes a signature occupies, at four bytes per field element.
     pub fn signature_bytes(&self) -> usize {
-        self.len() * DIGEST_ELEMS * 4
+        self.circuit_chains() * DIGEST_ELEMS * 4
     }
 }
 

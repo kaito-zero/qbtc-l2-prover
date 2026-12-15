@@ -8,14 +8,10 @@ use qbtc_l2_state::hash::{DIGEST_ELEMS, Digest, Hasher};
 use qbtc_l2_state::state::StateTree;
 use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
-use p3_mersenne_31::{
-    GenericPoseidon2LinearLayersMersenne31 as LinearLayers,
-    MERSENNE31_POSEIDON2_RC_16_EXTERNAL_FINAL, MERSENNE31_POSEIDON2_RC_16_EXTERNAL_INITIAL,
-    MERSENNE31_POSEIDON2_RC_16_INTERNAL, Mersenne31 as F,
-};
-use p3_poseidon2::GenericPoseidon2LinearLayers;
+use p3_mersenne_31::Mersenne31 as F;
 
 use crate::columns::*;
+use crate::perm;
 
 /// One account's path, as the trace needs it.
 pub struct Opening {
@@ -81,8 +77,7 @@ pub fn generate_trace(openings: &[Opening]) -> (RowMajorMatrix<F>, Digest) {
             let mut state = [F::ZERO; WIDTH];
             state[..DIGEST_ELEMS].copy_from_slice(&index_block);
             state[DIGEST_ELEMS..].copy_from_slice(&opening.leaf);
-            cells[INPUTS..INPUTS + WIDTH].copy_from_slice(&state);
-            let produced = fill_permutation(cells, state);
+            let produced = perm::fill(cells, PERM, state);
             assert_eq!(produced, record, "the record row disagrees with the hasher");
         }
 
@@ -107,8 +102,7 @@ pub fn generate_trace(openings: &[Opening]) -> (RowMajorMatrix<F>, Digest) {
             let mut state = [F::ZERO; WIDTH];
             state[..DIGEST_ELEMS].copy_from_slice(&left);
             state[DIGEST_ELEMS..].copy_from_slice(&right);
-            cells[INPUTS..INPUTS + WIDTH].copy_from_slice(&state);
-            digest = fill_permutation(cells, state);
+            digest = perm::fill(cells, PERM, state);
             remaining >>= 1;
         }
         assert_eq!(remaining, 0, "index {} needs more than {PATH_LEVELS} levels", opening.index);
@@ -121,8 +115,7 @@ pub fn generate_trace(openings: &[Opening]) -> (RowMajorMatrix<F>, Digest) {
             let mut state = [F::ZERO; WIDTH];
             state[..DIGEST_ELEMS].copy_from_slice(&acc);
             state[DIGEST_ELEMS..].copy_from_slice(&record);
-            cells[INPUTS..INPUTS + WIDTH].copy_from_slice(&state);
-            acc = fill_permutation(cells, state);
+            acc = perm::fill(cells, PERM, state);
         }
     }
 
@@ -143,55 +136,4 @@ pub fn exit_digest(records: &[(u64, Digest)]) -> Digest {
         acc = h.compress(acc, h.compress(index_block, leaf));
     }
     acc
-}
-
-/// Run the permutation over `state`, writing every committed intermediate into
-/// `cells`, and return the digest the Merkle node keeps.
-fn fill_permutation(cells: &mut [F], mut state: [F; WIDTH]) -> Digest {
-    LinearLayers::external_linear_layer(&mut state);
-    for round in 0..HALF_FULL_ROUNDS {
-        fill_full_round(
-            cells,
-            &mut state,
-            beginning_full_round(round),
-            &MERSENNE31_POSEIDON2_RC_16_EXTERNAL_INITIAL[round],
-        );
-    }
-    for round in 0..PARTIAL_ROUNDS {
-        fill_partial_round(
-            cells,
-            &mut state,
-            partial_round(round),
-            MERSENNE31_POSEIDON2_RC_16_INTERNAL[round],
-        );
-    }
-    for round in 0..HALF_FULL_ROUNDS {
-        fill_full_round(
-            cells,
-            &mut state,
-            ending_full_round(round),
-            &MERSENNE31_POSEIDON2_RC_16_EXTERNAL_FINAL[round],
-        );
-    }
-    state[..DIGEST_ELEMS].try_into().expect("digest fits")
-}
-
-fn fill_full_round(cells: &mut [F], state: &mut [F; WIDTH], base: usize, constants: &[F; WIDTH]) {
-    for (i, s) in state.iter_mut().enumerate() {
-        *s += constants[i];
-        // The register holds x^3; the constraint finishes the fifth power as
-        // x^3 * x^2.
-        cells[full_round_sbox(base, i)] = s.cube();
-        *s = s.exp_const_u64::<SBOX_DEGREE>();
-    }
-    LinearLayers::external_linear_layer(state);
-    cells[full_round_post(base)..full_round_post(base) + WIDTH].copy_from_slice(state);
-}
-
-fn fill_partial_round(cells: &mut [F], state: &mut [F; WIDTH], base: usize, constant: F) {
-    state[0] += constant;
-    cells[partial_round_sbox(base)] = state[0].cube();
-    state[0] = state[0].exp_const_u64::<SBOX_DEGREE>();
-    cells[partial_round_post_sbox(base)] = state[0];
-    LinearLayers::internal_linear_layer(state);
 }

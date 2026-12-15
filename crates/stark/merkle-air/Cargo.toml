@@ -29,3 +29,7 @@ rand.workspace = true
 [[bin]]
 name = "exit-proof"
 path = "src/main.rs"
+
+[[bin]]
+name = "chain-proof"
+path = "src/bin/chain-proof.rs"
