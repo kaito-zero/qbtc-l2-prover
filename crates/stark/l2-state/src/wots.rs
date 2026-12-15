@@ -9,7 +9,7 @@
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
 use p3_mersenne_31::Mersenne31 as F;
 
-use crate::hash::{DIGEST_ELEMS, Digest, Hasher};
+use crate::hash::{Counts, DIGEST_ELEMS, Digest, Hasher, RATE};
 use crate::limbs::LIMB_BITS;
 
 /// Bits of message a signature covers: eight digest elements of 30 bits.
@@ -146,6 +146,19 @@ impl Wots {
         let chain_steps = self.len() * (self.w() - 1);
         let compression = (self.len() * DIGEST_ELEMS).div_ceil(crate::hash::RATE);
         chain_steps + compression
+    }
+
+    /// The same, split by permutation width.
+    ///
+    /// The chain steps are width-16 compressions; only the hash over the
+    /// public key's chain ends is a width-24 sponge. The split matters because
+    /// the two cost different numbers of trace columns — see
+    /// [`Counts::weighted`].
+    pub fn verify_circuit_counts(&self) -> Counts {
+        Counts {
+            sponge: (self.len() * DIGEST_ELEMS).div_ceil(RATE),
+            compress: self.len() * (self.w() - 1),
+        }
     }
 
     /// Bytes a signature occupies, at four bytes per field element.

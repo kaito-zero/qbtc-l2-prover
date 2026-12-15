@@ -42,9 +42,29 @@ pub struct Counts {
     pub compress: usize,
 }
 
+/// Trace columns one width-24 permutation needs, at one S-box register per
+/// element: the state, then every full round's registers and output, then
+/// every partial round's register and first element.
+pub const SPONGE_COLUMNS: usize = 24 + 2 * 4 * (24 + 24) + 22 * 2;
+
+/// The same for width 16, which has eight fewer elements and eight fewer
+/// partial rounds.
+pub const COMPRESS_COLUMNS: usize = 16 + 2 * 4 * (16 + 16) + 14 * 2;
+
 impl Counts {
     pub const fn total(&self) -> usize {
         self.sponge + self.compress
+    }
+
+    /// Permutations weighted by the trace columns each needs.
+    ///
+    /// A bare permutation count understates a sponge by half: proof size and
+    /// proving time follow trace area, and a width-24 permutation is 452
+    /// columns against a width-16 one's 300. Reported as a multiple of a
+    /// width-16 permutation so it stays comparable with `total`.
+    pub fn weighted(&self) -> f64 {
+        (self.sponge * SPONGE_COLUMNS + self.compress * COMPRESS_COLUMNS) as f64
+            / COMPRESS_COLUMNS as f64
     }
 
     pub fn minus(&self, other: &Self) -> Self {
@@ -97,11 +117,21 @@ impl Hasher {
 
     /// One step along a Winternitz chain: a digest to a digest, with the chain
     /// index absorbed so that steps in different chains differ.
+    /// One step of a WOTS+ hash chain, tweaked so that a step at one position
+    /// cannot be replayed at another.
+    ///
+    /// Built from the width-16 compression rather than the width-24 sponge.
+    /// Nine elements fit in either and both cost one permutation, but the
+    /// width-24 permutation needs 452 trace columns against 300 — eight more
+    /// S-boxes in every full round and eight more partial rounds. The chains
+    /// are 375 of a transfer's 595 permutations, so that is the difference
+    /// between a circuit that is mostly width 24 and one that is entirely
+    /// width 16, which lets a single AIR host the chains and the Merkle paths
+    /// without carrying two sets of permutation columns.
     pub fn chain_step(&self, x: Digest, tweak: u32) -> Digest {
-        let mut input = [F::ZERO; DIGEST_ELEMS + 1];
-        input[..DIGEST_ELEMS].copy_from_slice(&x);
-        input[DIGEST_ELEMS] = F::from_u32(tweak);
-        self.hash(&input)
+        let mut block = [F::ZERO; DIGEST_ELEMS];
+        block[0] = F::from_u32(tweak);
+        self.compress(x, block)
     }
 
     pub fn counts(&self) -> Counts {

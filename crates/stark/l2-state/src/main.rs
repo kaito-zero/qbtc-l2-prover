@@ -41,10 +41,14 @@ fn row(label: &str, c: Counts) {
 }
 
 fn main() {
+    // Thirty, not the thirty-two first proposed: an exit is one record row,
+    // the path, and one accumulator row, and that has to come to a power of
+    // two rows because the AIR's row-kind markers are periodic with the exit
+    // as their period. See crates/stark/merkle-air.
     let state_depth: u32 = std::env::args()
         .nth(1)
         .and_then(|a| a.parse().ok())
-        .unwrap_or(32);
+        .unwrap_or(30);
     let key_depth: u32 = std::env::args()
         .nth(2)
         .and_then(|a| a.parse().ok())
@@ -84,7 +88,7 @@ fn main() {
     let recovered = wots.verify(&h, &sig, &digest);
     assert_eq!(recovered, auth_root, "the reference signature must verify");
     let verify_actual = h.counts().total();
-    let verify_cost = Counts { sponge: wots.verify_circuit_cost(), compress: 0 };
+    let verify_cost = wots.verify_circuit_counts();
     row("WOTS+ verify (circuit worst case)", verify_cost);
     println!(
         "  {:<38} {:>6}  (this signature's digits)",
@@ -118,6 +122,7 @@ fn main() {
             + sender_cost.sponge
             + recipient_cost.sponge,
         compress: digest_cost.compress
+            + verify_cost.compress
             + key_path.compress
             + sender_cost.compress
             + recipient_cost.compress,
@@ -131,7 +136,8 @@ fn main() {
     row("TOTAL, fee settled once per batch", per_tx);
     row("TOTAL, fee account touched per tx", with_fee);
 
-    println!("\nAt {US_PER_PERMUTATION} us per permutation:");
+    println!("\nAt {US_PER_PERMUTATION} us per permutation (one figure for both widths, so
+the millisecond columns below overstate the compressions a little):");
     println!(
         "  fee settled per batch   {:>7.1} ms/tx   {:>6.0} tx/s on one core",
         per_tx.total() as f64 * US_PER_PERMUTATION / 1000.0,
@@ -141,6 +147,17 @@ fn main() {
         "  fee account per tx      {:>7.1} ms/tx   {:>6.0} tx/s on one core",
         with_fee.total() as f64 * US_PER_PERMUTATION / 1000.0,
         1e6 / (with_fee.total() as f64 * US_PER_PERMUTATION)
+    );
+    println!(
+        "\n  Weighted by trace columns, a transfer is {:.0} width-16 permutations",
+        per_tx.weighted()
+    );
+    println!(
+        "  ({} sponge perms at {} columns, {} compressions at {} columns).",
+        per_tx.sponge,
+        qbtc_l2_state::hash::SPONGE_COLUMNS,
+        per_tx.compress,
+        qbtc_l2_state::hash::COMPRESS_COLUMNS
     );
     println!(
         "\n  Touching the fee account on every transfer costs {:.0}% more.",
