@@ -33,3 +33,7 @@ path = "src/main.rs"
 [[bin]]
 name = "chain-proof"
 path = "src/bin/chain-proof.rs"
+
+[[bin]]
+name = "update-proof"
+path = "src/bin/update-proof.rs"

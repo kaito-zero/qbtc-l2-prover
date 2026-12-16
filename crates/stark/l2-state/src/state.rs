@@ -18,7 +18,7 @@ use crate::limbs::{AMOUNT_LIMBS, MAX_MONEY, PKH_LIMBS, to_limbs};
 pub const LEAF_ELEMS: usize = AMOUNT_LIMBS + 1 + DIGEST_ELEMS + PKH_LIMBS;
 
 /// One account.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Account {
     /// Smallest units. Bounded by `MAX_MONEY`, so 51 bits, so two limbs.
     pub balance: u64,

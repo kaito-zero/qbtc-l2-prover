@@ -18,6 +18,7 @@ pub mod perm;
 pub mod chain;
 pub mod config;
 pub mod trace;
+pub mod update;
 
 pub use air::MerklePathAir;
 pub use trace::{Opening, exit_digest, generate_trace};

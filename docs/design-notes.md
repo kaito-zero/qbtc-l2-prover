@@ -601,10 +601,81 @@ preprocessed trace is the answer. Worth noting that the first two AIRs were righ
 to use periodic columns — their work really is a power of two, and a preprocessed
 trace there would have been 6% for nothing.
 
+## 13. The account-update AIR
+
+`crates/stark/merkle-air`'s `update` module is the piece a transfer is built
+from twice, once for the sender and once for the recipient. Against a public old
+root and new root it proves: the old leaf is at the public index under the old
+root; the new leaf is at the same index under the new root, reached through the
+same siblings; the two leaves differ only as a credit, a debit and a counter step
+allow; and the new balance has not wrapped around the field.
+
+### Interleaving, which is not decoration
+
+Sixty-four rows, a power of two, so the row-kind markers stay periodic:
+
+```
+  0  old leaf, first compression      1  new leaf, first compression
+  2  old leaf, second compression     3  new leaf, second compression
+  4  old path, level 0                5  new path, level 0
+ ...                                 ...
+ 62  old path, level 29              63  new path, level 29
+```
+
+Even rows work the old side, odd rows the new. Each row's permutation output
+goes to the next row's value for its own side while the other side is carried,
+which is what keeps everything one row apart: the old leaf's first compression
+is two rows from its second but only one carry hop from it, because the new row
+between them leaves the old side alone.
+
+The interleaving earns its keep on the siblings. Both paths have to climb
+through the same ones or a prover could move the leaf between the old tree and
+the new. Adjacent, that is one carried digest. Thirty rows apart it would have
+been thirty.
+
+Changing the balance does not change the siblings, only the nodes above the
+leaf, so one set of siblings read from the tree before the update serves both
+paths.
+
+### A thirty-bit range check for nothing
+
+Balances are two thirty-bit limbs, so `old + credit = new + debit` needs a borrow
+and a range check on the new limbs. Without the check a prover can claim a low
+limb of `l - d + 2^30`, take a borrow for it, and mint a billion satoshis.
+
+A thirty-bit range check usually wants a lookup table, and uni-stark has no
+second table to put one in. It came free instead: the sixty bits go one per row
+into the sixty-four rows the hashing already needs, accumulated against a
+periodic column of powers of two and compared against the limb when the
+thirtieth arrives. One boolean column, one accumulator, two markers. A test
+confirms a balance inflated by a limb scale is refused.
+
+The borrow is in {-1, 0, 1} rather than {0, 1}, since credit and debit both
+appear and either side can be the larger. Its constraint is a cubic, which is
+why the AIR's degree hint is 4.
+
+### Measured
+
+64 rows, 331 columns, **54.6 KB in 23 ms** at blowup 5.
+
+### What it leaves to its caller
+
+The old balance's limbs are not range-checked here. They are valid inductively:
+an empty tree's are zero, and every update that wrote one checked it. Worth
+stating because it is an assumption the genesis has to honour.
+
+The counter is not range-checked either, so a caller has to stop it wrapping;
+at one step per transfer that is 2^32 transfers from one account.
+
+And the nonce check, that the transaction's nonce equals the sender's counter
+before the step, belongs to the transfer rather than to the account, so it is
+not here.
+
 ### What the transfer AIR still has to do
 
-Join the three pieces: the signature over the transaction digest, the sender's
-old and new leaves against the old and new state roots, and the recipient's. The
-digits tie to the digest row's output rather than to a public value, which is
-what makes the batch message binding local rather than needing a public message
-per signature.
+Join the pieces: the transaction digest, the signature over it, the WOTS+ key
+tree path, and two of these updates. That is 1 + 512 + 20 + 64 + 64 = 661 rows,
+which section 12 explains wants a preprocessed trace rather than periodic
+markers. The digits tie to the digest row's output rather than to a public
+value, which is what makes the batch message binding local instead of needing a
+public message per signature.

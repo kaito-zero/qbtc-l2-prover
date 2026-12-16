@@ -248,6 +248,31 @@ binding constraint at batch scale, so the transfer AIR will use a preprocessed
 trace, while the exit and signature AIRs keep their periodic columns, whose work
 really is a power of two.
 
+## Sixth result: the account-update AIR
+
+`crates/stark/merkle-air`'s `update` module proves one account moving from an
+old state root to a new one: the old leaf under the old root at the public
+index, the new leaf under the new root at the same index through the *same*
+siblings, and a change to the two leaves that only a credit, a debit and a
+counter step allow. A transfer is two of these.
+
+Sixty-four rows, interleaved old and new, which is a power of two so the row
+markers stay periodic. The interleaving is what makes the shared siblings cheap:
+both paths must climb through the same ones or the leaf could be moved between
+the trees, and adjacent that is one carried digest rather than thirty.
+
+The balance arithmetic needed a thirty-bit range check on each new limb, or a
+prover could claim a low limb of `l - d + 2^30`, take a borrow for it, and mint.
+That usually wants a lookup table, and uni-stark has no second table to hold
+one. It came free: the sixty bits go one per row into the sixty-four rows the
+hashing already needs, accumulated against a periodic column of powers of two.
+One boolean column, one accumulator, two markers.
+
+**54.6 KB in 23 ms** at blowup 5, over 64 rows and 331 columns. Its tests run
+against the state implementation: a trace built from a real tree and a real
+account change has to reach the tree's root before the change and the root it
+has after, neither of which the AIR is told.
+
 Details and the two spec questions this leaves are in `docs/design-notes.md`.
 
 ## Layout
