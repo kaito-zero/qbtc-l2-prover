@@ -546,3 +546,65 @@ It would not have shown up in the reference implementation, which signs and
 verifies through the same dropped bit and agrees with itself. The circuit has to
 state the relationship between the message and the digits out loud, and a dropped
 bit makes the statement false.
+
+## 12. The circuit is now one permutation width, and what a transfer costs in rows
+
+The leaf hash was the last thing reaching for the width-24 sponge. A leaf is
+twenty elements, which is three eight-element chunks and so two compressions:
+the same count the sponge charged it, at 300 trace columns rather than 452. The
+transaction digest went the same way. A test now asserts that applying a
+transfer reaches the wider permutation zero times, because one straggler would
+put a second set of permutation columns on every row of an AIR for the sake of a
+handful of them.
+
+Where a transfer's permutations stand, all of them width 16:
+
+| | permutations |
+|---|---|
+| transaction digest | 1 |
+| WOTS+ verification | 512 |
+| WOTS+ key tree path | 20 |
+| state tree, sender | 64 |
+| state tree, recipient | 64 |
+| total, fee settled per batch | **661** |
+| total, fee account touched per transfer | 725 |
+
+Weighted by trace columns that is 661 width-16-equivalent permutations, against
+813 when this started. A **19% cut in trace area**, with no second permutation
+width anywhere.
+
+### 661 is not a power of two, and that is the next decision
+
+One permutation per row, so a transfer is 661 rows of work. The trace height has
+to be a power of two. Both AIRs so far get their row-kind markers from periodic
+columns, which cost nothing to commit but whose period has to divide the height,
+so the work per unit has to be a power of two as well. That was arranged for the
+exit (32 rows) and for the signature (512). It cannot be arranged for 661.
+
+Two ways out, and the choice is worth stating before the transfer AIR is written
+rather than after:
+
+**Pad each transfer to 1,024 rows.** Keeps the periodic markers and costs 363
+rows of nothing, 55% more rows than the work needs. The chain sweep measured
+what rows cost: 512 rows is 71.0 KB and 1,024 is 80.5 KB, so padding would buy
+about 13% on the proof and double the proving time.
+
+**Move the markers to a preprocessed trace.** A preprocessed column can hold any
+pattern, so a transfer is 661 rows and a batch of N is 661N padded only up to the
+next power of two, which for N in the thousands is a fraction of a percent. The
+cost is a second committed trace: the markers are around twenty columns against
+the main trace's 322, so every query opens about 6% more.
+
+6% on the proof against 35% of the proving time. Section 11 put a block-filling
+batch at 28 to 36 cores, so proving time is the binding constraint and the
+preprocessed trace is the answer. Worth noting that the first two AIRs were right
+to use periodic columns — their work really is a power of two, and a preprocessed
+trace there would have been 6% for nothing.
+
+### What the transfer AIR still has to do
+
+Join the three pieces: the signature over the transaction digest, the sender's
+old and new leaves against the old and new state roots, and the recipient's. The
+digits tie to the digest row's output rather than to a public value, which is
+what makes the batch message binding local rather than needing a public message
+per signature.

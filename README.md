@@ -231,6 +231,23 @@ dropped bit; a circuit has to state the relationship between message and digits
 out loud, and a dropped bit makes the statement false. Signing now goes through
 a reduced message.
 
+## The circuit is one permutation width, and a transfer is 661 rows
+
+The leaf hash was the last thing reaching for the width-24 sponge; twenty
+elements are three chunks and so two compressions, the same count the sponge
+charged, at 300 trace columns rather than 452. A test now asserts a transfer
+reaches the wider permutation zero times. A transfer is 661 permutations, down
+from 813 width-16-equivalents when this started, a 19% cut in trace area.
+
+One permutation per row, so 661 rows. That is not a power of two, and both AIRs
+so far take their row-kind markers from periodic columns, whose period has to
+divide the trace height. Padding a transfer to 1,024 rows costs 55% more rows,
+which the chain sweep prices at roughly double the proving time; a preprocessed
+trace holds any pattern and costs about 6% more per query. Proving time is the
+binding constraint at batch scale, so the transfer AIR will use a preprocessed
+trace, while the exit and signature AIRs keep their periodic columns, whose work
+really is a power of two.
+
 Details and the two spec questions this leaves are in `docs/design-notes.md`.
 
 ## Layout

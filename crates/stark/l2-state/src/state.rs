@@ -59,8 +59,15 @@ impl Account {
         out
     }
 
+    /// The leaf digest.
+    ///
+    /// Built from the width-16 compression rather than the width-24 sponge:
+    /// twenty elements are three chunks and so two compressions, which is what
+    /// the sponge costs too, but at 300 trace columns against 452. With the
+    /// WOTS+ chains and the Merkle paths already width 16, this is the last
+    /// hash in the circuit, so one AIR can host all of it.
     pub fn hash(&self, h: &Hasher) -> Digest {
-        h.hash(&self.to_elements())
+        h.hash_tree(&self.to_elements())
     }
 }
 
@@ -184,7 +191,7 @@ impl Transfer {
 
     /// What the sender signs.
     pub fn digest(&self, h: &Hasher) -> Digest {
-        h.hash(&self.to_elements())
+        h.hash_tree(&self.to_elements())
     }
 }
 
@@ -282,7 +289,33 @@ mod tests {
         let h = Hasher::new();
         h.reset();
         Account::empty().hash(&h);
-        assert_eq!(h.counts().sponge, 2, "20 elements over a rate of 16");
+        let counts = h.counts();
+        assert_eq!(counts.compress, 2, "three chunks of eight, so two compressions");
+        assert_eq!(counts.sponge, 0, "nothing in the circuit may use the wider permutation");
+    }
+
+    /// Everything a transfer hashes has to be the width-16 compression, or an
+    /// AIR proving a transfer would carry a second set of permutation columns
+    /// on every row for the sake of a handful of them.
+    #[test]
+    fn nothing_a_transfer_hashes_uses_the_wider_permutation() {
+        let h = Hasher::new();
+        let mut tree = StateTree::new(&h, 30);
+        let mut from = Account::empty();
+        from.balance = 10_000;
+        tree.set(&h, 1, from);
+        tree.set(&h, 2, Account::empty());
+        h.reset();
+        let transfer = Transfer {
+            sender_id: 1,
+            recipient_id: 2,
+            amount: 100,
+            fee: 1,
+            nonce: 0,
+        };
+        transfer.digest(&h);
+        apply_transfer(&h, &mut tree, &transfer, 20).expect("the transfer applies");
+        assert_eq!(h.counts().sponge, 0, "a transfer reached the wider permutation");
     }
 
     #[test]

@@ -117,6 +117,38 @@ impl Hasher {
 
     /// One step along a Winternitz chain: a digest to a digest, with the chain
     /// index absorbed so that steps in different chains differ.
+    /// Hash a fixed-length message with the width-16 compression instead of
+    /// the width-24 sponge.
+    ///
+    /// The message is cut into [`DIGEST_ELEMS`]-element chunks, the first chunk
+    /// is the chaining value, and each further chunk is compressed into it. A
+    /// 20-element leaf is three chunks and so two compressions, which is what
+    /// the sponge costs it as well, but at 300 trace columns rather than 452.
+    ///
+    /// Merkle-Damgard without length padding, so it would be extendable if a
+    /// verifier did not already know the length. Every use here is a fixed
+    /// shape fixed by the type being hashed, and a verifier hashing a leaf
+    /// knows it is hashing twenty elements.
+    pub fn hash_tree(&self, input: &[F]) -> Digest {
+        let mut chunks = input.chunks(DIGEST_ELEMS);
+        let first = chunks.next().expect("nothing to hash");
+        let mut acc = [F::ZERO; DIGEST_ELEMS];
+        acc[..first.len()].copy_from_slice(first);
+        let mut compressed = false;
+        for chunk in chunks {
+            let mut block = [F::ZERO; DIGEST_ELEMS];
+            block[..chunk.len()].copy_from_slice(chunk);
+            acc = self.compress(acc, block);
+            compressed = true;
+        }
+        if !compressed {
+            // A single chunk still has to go through the permutation, or the
+            // "hash" would be the message itself.
+            acc = self.compress(acc, [F::ZERO; DIGEST_ELEMS]);
+        }
+        acc
+    }
+
     /// One step of a WOTS+ hash chain, tweaked so that a step at one position
     /// cannot be replayed at another.
     ///
