@@ -481,11 +481,68 @@ At the chain's 600-second spacing that is **28 cores for the chains alone, and
 closer to 36 for a whole transfer** — an ordinary server, not a cluster. Worth
 knowing before anyone concludes the sequencer needs exotic hardware.
 
-### What this does not yet prove
+### Tying the digits to the message
 
-The digits are witness data. Tying them to the public message digest needs the
-message's 240 bits decomposed and the checksum recomputed, which does not fit the
-four-rows-per-chain shape and wants a region of its own — the trace would go to
-1,024 rows a signature. Until that exists this AIR proves that *some* digits walk
-the signature to the public key: the chain machinery, measured, but not yet a
-signature check.
+Without this the AIR proves that *some* digits walk the signature to the key,
+which is the chain machinery and not a signature check. It turned out to cost
+almost nothing, and it did not need the extra region first expected.
+
+The trick is the chain numbering. An element of the message digest carries 30
+bits, which at w=4 is exactly 15 digits, so element `e` owns digits `15e..15e+14`
+with nothing straddling a boundary. Give each element **16 chain slots** — its 15
+digits and one that closes it — and eight elements come to 128 chains, which is
+already the count the trace wants. On a closing slot's fold row the element's
+digits have been accumulated back into the element, and the constraint is one
+comparison against the public message.
+
+Renumbering chains is free: any bijection between digits and chains does, as long
+as signer and verifier agree, since the tweak follows the chain index.
+
+The five checksum digits go in the closing slots of the **last** five elements,
+because the checksum is not known until every message digit has been read and a
+circuit can only compare the two once both are complete. The closing slots of the
+first three elements carry no digit. Two accumulators run the length of the
+trace — the checksum the message digits imply, which is the sum of the flag
+counts, and the checksum the checksum digits spell in base w — and the last row
+requires them equal. That is what stops an attacker walking every digit forward.
+
+No bit columns are needed. The digit is `(w - 1)` minus the flag count, a sum of
+three booleans, so it is in range with nothing further to constrain, and an
+element is rebuilt from `digit * 4^slot` directly.
+
+Four columns and eleven periodic markers, for 322 in all. Measured:
+
+| | proof | prove |
+|---|---|---|
+| chains only | 71.0 KB | 0.103 s |
+| digits tied to the message | 72.9 KB | 0.178 s |
+
+**2.7% on the proof and 73% on the proving time**, which is what a signature
+verification costs over the chain machinery alone.
+
+### The digit width has to divide thirty
+
+The layout needs `log_w` to divide [`LIMB_BITS`]. It does for w=4, where two bits
+divide thirty. It does not for w=16, where four do not: digits straddle element
+boundaries, and a circuit would have to carry a partial digit across, which the
+fixed row shape has nowhere to put. One more reason w=4 is the parameter, on top
+of the 1.9x in permutations the sweep already measured.
+
+### A gap in the scheme, found by constraining it
+
+Constraining the reconstruction surfaced a real one. The scheme reads
+`MESSAGE_BITS` = 240 bits, thirty per element, but a Mersenne31 element carries
+**thirty-one**, and its top bit is set about half the time. Signing a digest
+directly therefore ignored a bit per element: two digests differing only in those
+bits produced the same digits, so **one signature verified against both**.
+
+The fix is to sign a reduced message — the low thirty bits of each element —
+rather than the digest, which is what `Wots::message_from_digest` now does, with a
+test pinning the behaviour. The 240 bits that remain are a 120-bit collision
+bound, which is the security the scheme claims anyway. Whoever checks a signature
+has to be checking it against that message.
+
+It would not have shown up in the reference implementation, which signs and
+verifies through the same dropped bit and agrees with itself. The circuit has to
+state the relationship between the message and the digits out loud, and a dropped
+bit makes the statement false.

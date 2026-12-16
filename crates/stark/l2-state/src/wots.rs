@@ -56,7 +56,11 @@ impl Wots {
     /// preprocessed column marking where the real chains stop, on every row.
     /// The extra chains carry no digit and are always walked their full length.
     pub fn circuit_chains(&self) -> usize {
-        self.len().next_power_of_two()
+        if self.layout_binds_the_message() {
+            DIGEST_ELEMS * self.slots_per_element()
+        } else {
+            self.len().next_power_of_two()
+        }
     }
 
     /// Read bit `n` of the message, where the digest's eight elements are read
@@ -66,8 +70,31 @@ impl Wots {
         (element >> (n % LIMB_BITS)) & 1
     }
 
-    /// Split a digest into base-w digits, low bits first, then append the
+    /// Reduce a digest to a signable message: the low [`LIMB_BITS`] bits of
+    /// every element.
+    ///
+    /// The scheme reads [`MESSAGE_BITS`] bits, thirty per element, but a
+    /// Mersenne31 element carries thirty-one and its top bit is set about half
+    /// the time. Signing the digest directly therefore ignores a bit per
+    /// element: two digests differing only in those bits have the same digits,
+    /// so one signature verifies against both. Whoever is checking a signature
+    /// has to be checking it against *this* message, and the 240 bits that
+    /// remain are a 120-bit collision bound, which is the security the scheme
+    /// claims anyway.
+    ///
+    /// Found while constraining the digits in-circuit, where the reconstructed
+    /// element has to equal the message element and a dropped bit shows up at
+    /// once.
+    pub fn message_from_digest(digest: &Digest) -> Digest {
+        let mask = (1u32 << LIMB_BITS) - 1;
+        core::array::from_fn(|i| F::from_u32(digest[i].as_canonical_u32() & mask))
+    }
+
+    /// Split a message into base-w digits, low bits first, then append the
     /// checksum digits.
+    ///
+    /// Expects a message from [`Self::message_from_digest`]; anything above
+    /// [`MESSAGE_BITS`] is not read and so not signed.
     ///
     /// The bits are taken from the concatenated stream rather than per element,
     /// because `LIMB_BITS` is 30 and a digit width need not divide it: w=16
@@ -89,15 +116,78 @@ impl Wots {
         out
     }
 
-    /// The digits the circuit works from: [`Self::digits`] padded with zeros to
-    /// [`Self::circuit_chains`].
+    /// Digits per message element, when the digit width divides
+    /// [`LIMB_BITS`].
+    pub const fn digits_per_element(&self) -> usize {
+        (LIMB_BITS / self.log_w) as usize
+    }
+
+    /// Chain slots an element gets: its digits plus one, rounded up to a power
+    /// of two.
     ///
-    /// A zero digit means the chain is walked its full length, which is what
-    /// the padding chains do.
+    /// The spare slot is what makes the circuit layout work. An element's
+    /// digits have to be accumulated back into the element and checked against
+    /// the public message, and that check needs a row the accumulation is
+    /// finished on. With fifteen digits and one closing slot per element, eight
+    /// elements come to 128 chains, which is already the count the trace wants.
+    pub const fn slots_per_element(&self) -> usize {
+        (self.digits_per_element() + 1).next_power_of_two()
+    }
+
+    /// Which digit a chain carries, as the circuit numbers the chains.
+    ///
+    /// Chain `c` belongs to element `c / slots`. Within an element the first
+    /// fifteen slots carry that element's message digits and the sixteenth
+    /// closes it. The five checksum digits go in the closing slots of the last
+    /// five elements, because the checksum is not known until every message
+    /// digit has been read, and a circuit can only check it once both are
+    /// complete. The closing slots of the first three elements carry nothing.
+    ///
+    /// Renumbering chains is free: any bijection between digits and chains does,
+    /// as long as signer and verifier agree, since the tweak follows the chain
+    /// index. What is not free is the digit width — this layout needs `log_w`
+    /// to divide [`LIMB_BITS`], which holds for w=4 and not for w=16.
+    pub fn chain_digit(&self, digest: &Digest, chain: usize) -> u8 {
+        let digits = self.digits(digest);
+        let slots = self.slots_per_element();
+        let per = self.digits_per_element();
+        let (element, slot) = (chain / slots, chain % slots);
+        if slot < per {
+            return digits[element * per + slot];
+        }
+        let spare = DIGEST_ELEMS - self.len2();
+        if element >= spare {
+            digits[self.len1() + (element - spare)]
+        } else {
+            0
+        }
+    }
+
+    /// The digits the circuit works from, one per chain in the circuit's own
+    /// chain order. See [`Self::chain_digit`].
     pub fn circuit_digits(&self, digest: &Digest) -> Vec<u8> {
-        let mut out = self.digits(digest);
-        out.resize(self.circuit_chains(), 0);
-        out
+        if !self.layout_binds_the_message() {
+            let mut out = self.digits(digest);
+            out.resize(self.circuit_chains(), 0);
+            return out;
+        }
+        (0..self.circuit_chains())
+            .map(|c| self.chain_digit(digest, c))
+            .collect()
+    }
+
+    /// Whether the element-closing chain layout applies, and so whether a
+    /// circuit can tie the digits back to the message digest.
+    ///
+    /// It needs the digit width to divide [`LIMB_BITS`], so that an element's
+    /// digits are exactly its own bits and can be accumulated back into it.
+    /// True for w=4, where two bits divide thirty. False for w=16, where four
+    /// do not and digits straddle element boundaries — a circuit would have to
+    /// carry a partial digit across the boundary, which the fixed row shape has
+    /// nowhere to put. One more reason w=4 is the parameter, on top of the 1.9x
+    /// in permutations the sweep already measured.
+    pub const fn layout_binds_the_message(&self) -> bool {
+        LIMB_BITS as usize % self.log_w as usize == 0
     }
 
     /// Walk a chain `steps` times, tweaked by the chain index and the position
@@ -263,6 +353,41 @@ mod tests {
         // The forged signature is a valid chain walk, so it reconstructs some
         // public key, but not this one.
         assert_ne!(wots.verify(&h, &forged, &msg), pk);
+    }
+
+    /// The scheme reads thirty bits an element but the field carries
+    /// thirty-one, so a digest signed without reduction drops a bit per
+    /// element and one signature covers two messages.
+    #[test]
+    fn a_digest_must_be_reduced_before_signing() {
+        let wots = Wots::W4;
+        let h = Hasher::new();
+        let mut digest = seed(&h, 7);
+        // Find an element whose top bit is clear and set it: the reduced
+        // message is unchanged, so the digits are too.
+        let spot = digest
+            .iter()
+            .position(|e| e.as_canonical_u32() < 1 << LIMB_BITS)
+            .expect("some element has room");
+        let flipped = {
+            let mut d = digest;
+            d[spot] = F::from_u32(d[spot].as_canonical_u32() | 1 << LIMB_BITS);
+            d
+        };
+        assert_ne!(digest, flipped, "the two digests differ");
+        assert_eq!(
+            wots.digits(&digest),
+            wots.digits(&flipped),
+            "two digests differing above the message width must share their digits"
+        );
+        // Reducing first makes them the same message, which is the point:
+        // the signature is over the message, and the message is what a
+        // verifier has to be handed.
+        assert_eq!(
+            Wots::message_from_digest(&digest),
+            Wots::message_from_digest(&flipped)
+        );
+        digest[spot] = F::ZERO;
     }
 
     #[test]

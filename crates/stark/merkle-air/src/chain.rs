@@ -70,8 +70,37 @@ pub const CHAIN: usize = ACTIVE + 1;
 /// The running digest over the chain ends.
 pub const ACC: usize = CHAIN + 1;
 
+/// Flags applied so far in this chain. On a fold row this is the whole count,
+/// and the chain's digit is `STEPS - APPLIED`.
+pub const APPLIED: usize = ACC + DIGEST;
+
+/// This element's digits accumulated back into the element, to be checked
+/// against the public message.
+pub const BITACC: usize = APPLIED + 1;
+
+/// The checksum as the message digits define it: the sum of `w - 1 - digit`.
+pub const CSUM: usize = BITACC + 1;
+
+/// The checksum as the checksum digits spell it, so the two can be compared.
+pub const CSDIG: usize = CSUM + 1;
+
 /// Where the permutation's own columns start.
-pub const PERM: usize = ACC + DIGEST;
+pub const PERM: usize = CSDIG + 1;
+
+/// Message elements, so elements in a digest.
+pub const ELEMENTS: usize = DIGEST;
+
+/// Digits an element's bits make at w = 4: thirty bits, two to a digit.
+pub const DIGITS_PER_ELEMENT: usize = 15;
+
+/// Chain slots an element gets: its digits, plus one that closes it.
+pub const SLOTS_PER_ELEMENT: usize = 16;
+
+/// Chains carrying checksum digits, in the closing slots of the last elements.
+pub const CHECKSUM_CHAINS: usize = 5;
+
+/// Closing slots before the checksum ones, which carry no digit at all.
+pub const SPARE_ELEMENTS: usize = ELEMENTS - CHECKSUM_CHAINS;
 
 /// The permutation's inputs.
 pub const INPUTS: usize = PERM;
@@ -90,13 +119,33 @@ pub const fn tweak(chain: usize, step: usize) -> u32 {
     ((chain as u32) << 8) | step as u32
 }
 
-/// Proves one WOTS+ signature's chains against a public key digest.
+/// Proves WOTS+ chains against a public key digest, and optionally ties the
+/// digits those chains used back to a public message.
+///
+/// Without the tie this proves that *some* digits walk the signature to the
+/// key, which is the chain machinery but not a signature check. With it the
+/// digits have to be the ones the message defines, checksum included, and the
+/// statement is a verification.
+///
+/// The tie costs a public message per signature, so a bound AIR proves one
+/// signature at a time. That is not a limitation of the binding but of where
+/// the message comes from: in the transfer circuit the message is the
+/// transaction digest, computed in the same trace, and the digits tie to that
+/// row's output rather than to a public value.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ChainAir;
+pub struct ChainAir {
+    bind: bool,
+}
 
 impl ChainAir {
+    /// Chains only, for any number of signatures.
     pub const fn new() -> Self {
-        Self
+        Self { bind: false }
+    }
+
+    /// Chains with the digits tied to a public message. One signature.
+    pub const fn binding() -> Self {
+        Self { bind: true }
     }
 }
 
@@ -113,16 +162,40 @@ struct Marks<E> {
     /// The last fold row of a signature, where the chain counter restarts
     /// rather than advancing.
     signature_end: E,
+    /// A chain's first step row, where the applied-flag count starts over.
+    first_step: E,
+    /// On a fold row, the weight this chain's digit carries in its element:
+    /// `4^slot`, and zero in a closing slot.
+    weight: E,
+    /// One per element, marking the fold row of its closing slot.
+    closing: Vec<E>,
 }
 
-impl<E: Clone> Marks<E> {
+impl<E: Clone + Default> Marks<E> {
+    /// The binding markers are only there when the AIR binds the message, so
+    /// the tail is read as empty rather than indexed.
     fn read(values: &[E]) -> Self {
+        if values.len() < 7 + ELEMENTS {
+            return Self {
+                step: values[0].clone(),
+                last_step: values[1].clone(),
+                fold: values[2].clone(),
+                index: values[3].clone(),
+                signature_end: values[4].clone(),
+                first_step: E::default(),
+                weight: E::default(),
+                closing: Vec::new(),
+            };
+        }
         Self {
             step: values[0].clone(),
             last_step: values[1].clone(),
             fold: values[2].clone(),
             index: values[3].clone(),
             signature_end: values[4].clone(),
+            first_step: values[5].clone(),
+            weight: values[6].clone(),
+            closing: values[7..7 + ELEMENTS].to_vec(),
         }
     }
 }
@@ -137,11 +210,12 @@ impl BaseAir<F> for ChainAir {
             .chain(core::iter::once(ACTIVE))
             .chain(core::iter::once(CHAIN))
             .chain(ACC..ACC + DIGEST)
+            .chain(APPLIED..=CSDIG)
             .collect()
     }
 
     fn num_periodic_columns(&self) -> usize {
-        5
+        if self.bind { 7 + ELEMENTS } else { 5 }
     }
 
     fn periodic_columns(&self) -> std::borrow::Cow<'_, [Vec<F>]> {
@@ -150,7 +224,7 @@ impl BaseAir<F> for ChainAir {
                 .map(|row| if f(row) { F::ONE } else { F::ZERO })
                 .collect::<Vec<F>>()
         };
-        std::borrow::Cow::Owned(vec![
+        let mut columns = vec![
             mark(&|row| row < STEPS),
             mark(&|row| row == STEPS - 1),
             mark(&|row| row == STEPS),
@@ -164,12 +238,48 @@ impl BaseAir<F> for ChainAir {
                     if row == CHAINS * ROWS_PER_CHAIN - 1 { F::ONE } else { F::ZERO }
                 })
                 .collect(),
-        ])
+        ];
+        if self.bind {
+            // Period one chain: the row a chain's flag count starts from.
+            columns.push(
+                (0..ROWS_PER_CHAIN)
+                    .map(|row| if row == 0 { F::ONE } else { F::ZERO })
+                    .collect(),
+            );
+            // Period one element: the weight a slot's digit carries, on that
+            // slot's fold row. Zero in the closing slot, which carries a
+            // checksum digit rather than part of the element.
+            columns.push(
+                (0..SLOTS_PER_ELEMENT * ROWS_PER_CHAIN)
+                    .map(|row| {
+                        let (slot, within) = (row / ROWS_PER_CHAIN, row % ROWS_PER_CHAIN);
+                        if within == STEPS && slot < DIGITS_PER_ELEMENT {
+                            F::from_u64(1 << (2 * slot))
+                        } else {
+                            F::ZERO
+                        }
+                    })
+                    .collect(),
+            );
+            // Period one signature: the fold row closing each element.
+            for element in 0..ELEMENTS {
+                let closing = (element * SLOTS_PER_ELEMENT + DIGITS_PER_ELEMENT)
+                    * ROWS_PER_CHAIN
+                    + STEPS;
+                columns.push(
+                    (0..CHAINS * ROWS_PER_CHAIN)
+                        .map(|row| if row == closing { F::ONE } else { F::ZERO })
+                        .collect(),
+                );
+            }
+        }
+        std::borrow::Cow::Owned(columns)
     }
 
-    /// The public key digest over every chain end.
+    /// The public key digest over every chain end, then the message the digits
+    /// must come from when the AIR binds them.
     fn num_public_values(&self) -> usize {
-        DIGEST
+        if self.bind { DIGEST + ELEMENTS } else { DIGEST }
     }
 
     fn max_constraint_degree(&self) -> Option<usize> {
@@ -261,6 +371,101 @@ impl<AB: AirBuilder<F = F>> Air<AB> for ChainAir {
             transition.assert_zero((AB::Expr::ONE - mark.fold.clone()) * (there - here));
         }
 
+        // --- tying the digits to the message ---------------------------------
+        if self.bind {
+            let message = &pk[DIGEST..];
+            let applied: AB::Expr = local[APPLIED].into();
+            // Valid on a fold row, where every flag of the chain has been
+            // counted. A sum of three booleans, so the digit is in range with
+            // nothing further to constrain.
+            let digit = AB::Expr::from_usize(STEPS) - applied.clone();
+            let closing: AB::Expr = mark
+                .closing
+                .iter()
+                .fold(AB::Expr::ZERO, |acc, m| acc + m.clone());
+            // The weight a checksum digit carries: the closing slots of the
+            // last elements spell the checksum in base w.
+            let checksum_weight = mark.closing[SPARE_ELEMENTS..]
+                .iter()
+                .enumerate()
+                .fold(AB::Expr::ZERO, |acc, (k, m)| {
+                    acc + m.clone() * AB::Expr::from_u64(1 << (2 * k))
+                });
+
+            // A chain's flag count starts from zero.
+            builder.assert_zero(mark.first_step.clone() * applied.clone());
+
+            // The closing slots before the checksum ones carry no digit, so
+            // their chains are walked their full length.
+            let unused: AB::Expr = mark.closing[..SPARE_ELEMENTS]
+                .iter()
+                .fold(AB::Expr::ZERO, |acc, m| acc + m.clone());
+            builder.assert_zero(unused * digit.clone());
+
+            // An element's digits have to rebuild the element.
+            for (e, closing_e) in mark.closing.iter().enumerate() {
+                builder.assert_zero(
+                    closing_e.clone() * (at(&local, BITACC, 0) - message[e].clone()),
+                );
+            }
+
+            let mut t = builder.when_transition();
+            let step_on = mark.step.clone();
+            let fold_on = mark.fold.clone();
+
+            // The flag count rises across a chain's step rows.
+            let next_applied: AB::Expr = next[APPLIED].into();
+            t.assert_zero(
+                step_on.clone() * (next_applied - applied.clone() - active.clone()),
+            );
+
+            // The element accumulator takes each slot's digit at its weight,
+            // and empties on the row that closes the element.
+            let bitacc: AB::Expr = at(&local, BITACC, 0);
+            let next_bitacc: AB::Expr = at(&next, BITACC, 0);
+            t.assert_zero(
+                fold_on.clone()
+                    * (next_bitacc.clone()
+                        - (AB::Expr::ONE - closing.clone())
+                            * (bitacc.clone() + digit.clone() * mark.weight.clone())),
+            );
+            t.assert_zero((AB::Expr::ONE - fold_on.clone()) * (next_bitacc - bitacc));
+
+            // The checksum the message digits imply, which is the sum of
+            // `w - 1 - digit` and so the sum of the flag counts.
+            let csum: AB::Expr = at(&local, CSUM, 0);
+            let next_csum: AB::Expr = at(&next, CSUM, 0);
+            t.assert_zero(
+                fold_on.clone()
+                    * (next_csum.clone()
+                        - csum.clone()
+                        - applied * (AB::Expr::ONE - closing.clone())),
+            );
+            t.assert_zero((AB::Expr::ONE - fold_on.clone()) * (next_csum - csum.clone()));
+
+            // The checksum the checksum digits spell.
+            let csdig: AB::Expr = at(&local, CSDIG, 0);
+            let next_csdig: AB::Expr = at(&next, CSDIG, 0);
+            t.assert_zero(
+                fold_on.clone()
+                    * (next_csdig.clone()
+                        - csdig.clone()
+                        - digit.clone() * checksum_weight.clone()),
+            );
+            t.assert_zero((AB::Expr::ONE - fold_on) * (next_csdig - csdig.clone()));
+
+            let mut first = builder.when_first_row();
+            first.assert_zero(at(&local, BITACC, 0));
+            first.assert_zero(at(&local, CSUM, 0));
+            first.assert_zero(at(&local, CSDIG, 0));
+
+            // The last row closes the final element, so both checksums are
+            // complete there and have to agree. Without this an attacker could
+            // walk every digit forward and claim a message of larger digits.
+            let mut last = builder.when_last_row();
+            last.assert_zero(csdig + digit * checksum_weight - csum);
+        }
+
         // --- the ends of the trace -------------------------------------------
         let mut first = builder.when_first_row();
         first.assert_zero(local[CHAIN].into());
@@ -319,6 +524,9 @@ pub fn generate_batch_trace(
     let rows = signatures.len() * CHAINS * ROWS_PER_CHAIN;
     let mut values = vec![F::ZERO; rows * WIDTH_COLS];
     let mut acc = [F::ZERO; DIGEST];
+    let mut bitacc = F::ZERO;
+    let mut csum = F::ZERO;
+    let mut csdig = F::ZERO;
 
     for (n, (signature, digits)) in signatures.iter().enumerate() {
     let base_chain = n * CHAINS;
@@ -331,6 +539,10 @@ pub fn generate_batch_trace(
             cells[V..V + DIGEST].copy_from_slice(&v);
             cells[CHAIN] = F::from_usize(chain);
             cells[ACC..ACC + DIGEST].copy_from_slice(&acc);
+            cells[APPLIED] = F::from_usize(step.saturating_sub(digit));
+            cells[BITACC] = bitacc;
+            cells[CSUM] = csum;
+            cells[CSDIG] = csdig;
             // The step is applied from the digit's position onward.
             let applied = step >= digit;
             cells[ACTIVE] = if applied { F::ONE } else { F::ZERO };
@@ -347,10 +559,28 @@ pub fn generate_batch_trace(
         cells[V..V + DIGEST].copy_from_slice(&v);
         cells[CHAIN] = F::from_usize(chain);
         cells[ACC..ACC + DIGEST].copy_from_slice(&acc);
+        cells[APPLIED] = F::from_usize(STEPS - digit);
+        cells[BITACC] = bitacc;
+        cells[CSUM] = csum;
+        cells[CSDIG] = csdig;
         let mut state = [F::ZERO; WIDTH];
         state[..DIGEST].copy_from_slice(&acc);
         state[DIGEST..].copy_from_slice(&v);
         acc = perm::fill(cells, PERM, state);
+
+        // What the fold row hands the next chain.
+        let slot = chain % SLOTS_PER_ELEMENT;
+        let element = chain / SLOTS_PER_ELEMENT;
+        if slot < DIGITS_PER_ELEMENT {
+            bitacc += F::from_usize(digit) * F::from_u64(1 << (2 * slot));
+            csum += F::from_usize(STEPS - digit);
+        } else {
+            bitacc = F::ZERO;
+            if element >= SPARE_ELEMENTS {
+                csdig += F::from_usize(digit)
+                    * F::from_u64(1 << (2 * (element - SPARE_ELEMENTS)));
+            }
+        }
     }
     }
 

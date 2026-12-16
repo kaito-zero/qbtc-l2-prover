@@ -213,8 +213,23 @@ batch of 49,443 would carry perhaps 200 KB of proof against 4.3 MB of data.
 Filling such a block takes about **28 cores for the chains, 36 for whole
 transfers**, at the chain's 600-second spacing: an ordinary server.
 
-Still witness-only on the digits. Tying them to the message digest needs the
-240 bits decomposed and the checksum recomputed, in a region of its own.
+The digits are now tied to the message, so this is a signature verification
+rather than just the chain machinery, and it cost less than expected: **2.7% on
+the proof and 73% on the proving time**, no extra rows. The trick is the chain
+numbering — an element carries 30 bits, which at w=4 is exactly 15 digits, so
+giving each element 16 chain slots (15 digits and one that closes it) puts eight
+elements at 128 chains, the count the trace already wanted. The closing slot's
+fold row is where the element has been rebuilt and can be compared against the
+message.
+
+Constraining that surfaced a real gap in the scheme. It reads 240 bits, thirty
+per element, but a Mersenne31 element carries thirty-one and its top bit is set
+about half the time — so signing a digest directly dropped a bit per element and
+**one signature verified against two different digests**. The reference
+implementation could not see it, since it signs and verifies through the same
+dropped bit; a circuit has to state the relationship between message and digits
+out loud, and a dropped bit makes the statement false. Signing now goes through
+a reduced message.
 
 Details and the two spec questions this leaves are in `docs/design-notes.md`.
 
