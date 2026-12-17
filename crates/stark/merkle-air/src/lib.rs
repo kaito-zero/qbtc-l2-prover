@@ -15,6 +15,7 @@
 pub mod air;
 pub mod columns;
 pub mod perm;
+pub mod canonical;
 pub mod chain;
 pub mod config;
 pub mod trace;

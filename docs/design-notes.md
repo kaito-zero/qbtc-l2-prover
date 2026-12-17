@@ -679,3 +679,73 @@ which section 12 explains wants a preprocessed trace rather than periodic
 markers. The digits tie to the digest row's output rather than to a public
 value, which is what makes the batch message binding local instead of needing a
 public message per signature.
+
+## 14. Splitting a digest element, and the one pair that aliases
+
+The signed message is the low thirty bits of each digest element (section 11),
+so a circuit that computes the transaction digest itself has to state the
+relationship: `x = low + 2^30 * top`.
+
+That is not quite enough, and the gap is not obvious. Mersenne31's modulus is
+`2^31 - 1`, so a canonical element runs to `2^31 - 2`, while `low + 2^30 * top`
+runs to `2^31 - 1`, which is zero. Exactly one pair is a second name for an
+element the prover does not hold:
+
+```
+  low = 2^30 - 1, top = 1   ->   2^31 - 1   ==   0   (mod 2^31 - 1)
+```
+
+Left alone, a prover holding a digest element of zero could claim its message
+limb is `2^30 - 1`, which is a different message under the same digest.
+
+One pair, so one constraint: when the top bit is set, the low part must have an
+inverse after `2^30 - 1` is taken off it, which says it is not that value. The
+inverse is a witness column, unconstrained when the top bit is clear. Degree 3.
+`crates/stark/merkle-air/src/canonical.rs`, with a test that the forgery is
+refused whatever the prover puts in the witness column.
+
+The low part still needs its own thirty-bit range check. Section 13 has the
+cheap way: a bit a row, accumulated against a periodic column of powers of two,
+in rows the hashing needs anyway.
+
+## 15. What L1 has to be handed per exit
+
+The exit circuit commits each exit as `hash(index, leaf)`, with the leaf taken
+as witness. That means L1 has to recompute the leaf to check the digest, so it
+needs the whole preimage. Balance and public key hash are already in the payout
+output, so the extra is the account id, the leaf counter and the L2 auth root:
+
+| | bytes per exit |
+|---|---|
+| payout output (value 8, pkh 32, recovery tag 1) | 41 |
+| account id, leaf counter, auth root | 40 |
+| proof, amortised over 1,024 exits | 122 |
+| **total** | **203** |
+
+Against a 4.43 MB usable block that is about **21,800 exits a block**, not the
+proof-only figure of 35,840 in section 10, which counted the proof and nothing
+else.
+
+### Hashing the leaf inside the circuit is worth 40 bytes an exit
+
+If the circuit hashes the leaf from its preimage and commits
+`hash(index, balance, pkh)` instead, L1 reads both from the payout output and
+needs nothing beyond the account id. Per exit: 41 + 4 + proof. The cost is two
+compressions, since the leaf is twenty elements in three chunks, so an exit goes
+from 32 rows to 34 and about 6% more proof.
+
+That comes to roughly **168 bytes an exit, or 26,000 a block**: a fifth better
+for 6% more proving.
+
+### 34 is not a power of two either
+
+So the exit circuit joins the transfer AIR in wanting a preprocessed trace
+rather than periodic markers (section 12). There is a second prize in that. With
+periodic markers the batch size has to be a power of two, because the trace
+height is; with a preprocessed trace only the height does, so the batch can be
+chosen to *fill* it. 65,536 rows holds 1,927 exits at 34 rows each rather than
+1,024 at 64-row periods, which amortises the proof about 1.9 times further,
+to somewhere near 112 bytes an exit.
+
+The record row stays one row: `index`, two balance limbs and nine public-key-hash
+limbs are twelve elements, which is two chunks and so one compression.
