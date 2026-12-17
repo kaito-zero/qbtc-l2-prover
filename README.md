@@ -300,19 +300,25 @@ message digit with the chain walked forward so the public key never moves --
 and require a constraint to refuse each one. Two of them check *which* row
 caught the forgery, so they cannot quietly decay into testing something else.
 
-Constraining all that cost eight columns out of 376 and no rows at all: those
-512 signature rows were already in the 661, running honest permutations with
-nothing said about them (`results/authorisation-cost.txt`). So the throughput
-below is what it was before authorisation was proved.
+It also bounds the recipient's balance by MAX_MONEY, which the state
+implementation enforces and the circuit did not, so the two now agree on what a
+valid transition is. Stated as a subtraction with both limbs range-checked,
+because a balance is wider than the field; the low limb alone would miss it,
+since paying one unit over wraps that limb to a legal value.
+
+Constraining all that cost ten columns out of 378 and no rows at all: those
+512 signature rows and the 72 extra range bits fitted in the 661 the circuit
+already spent (`results/authorisation-cost.txt`). The throughput below is
+within three per cent of what it was when the circuit proved neither.
 
 The measurement that matters is what bounds throughput
 (`results/transfer-batching.tsv`):
 
 | Transfers | Trace rows | Blowup | Bytes a transfer | Transfers a block |
 |---|---|---|---|---|
-| 32 | 32,768 | 5 | 4,634 | 949 |
-| 99 | 65,536 | 5 | 1,584 | 2,745 |
-| 396 | 262,144 | 1 | 1,273 | 3,399 |
+| 32 | 32,768 | 5 | 4,628 | 951 |
+| 99 | 65,536 | 5 | 1,596 | 2,724 |
+| 396 | 262,144 | 1 | 1,317 | 3,289 |
 
 The data model put a 4.5 MB block at 49,443 transfers. The circuit says that is
 unreachable without recursion: the per-transfer cost falls with the logarithm of
@@ -321,7 +327,7 @@ aborted here, since the quotient domain is 32 times the trace. Reaching the
 data's 30 bytes a transfer would need some 17,000 in one proof, about 11 million
 rows, forty times what fits.
 
-So v1 without recursion is about 3,400 transfers a block, 5.6 a second against
+So v1 without recursion is about 3,300 transfers a block, 5.5 a second against
 L1's 1.4. A four-fold improvement rather than sixty. The sixty is behind
 recursion, and that is now a measured claim rather than an assumed one. Proving
 is not the constraint: 0.08 core-seconds a transfer.

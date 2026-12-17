@@ -161,12 +161,18 @@ pub const MID_ROOT: usize = TOTAL + LIMBS;
 pub const SENDER_NEW: usize = MID_ROOT + DIGEST;
 pub const RECIPIENT_NEW: usize = SENDER_NEW + LIMBS;
 
+/// How much of the supply the recipient's new balance leaves unused:
+/// `MAX_MONEY - recipient_new`, in the same two limbs. Range-checking this
+/// rather than comparing directly is what makes the bound exact, since a
+/// balance is wider than the field.
+pub const ROOM: usize = RECIPIENT_NEW + LIMBS;
+
 /// The root of the sender's WOTS+ key tree, read off its account leaf on row 1
 /// and reached by the key path on row 660.
 ///
 /// The only column the authorisation adds. Everything else it needs lives in
 /// columns the update rows use and the signature rows do not.
-pub const AUTH_ROOT: usize = RECIPIENT_NEW + LIMBS;
+pub const AUTH_ROOT: usize = ROOM + LIMBS;
 
 /// Where the carried block ends.
 pub const CARRIED_END: usize = AUTH_ROOT + DIGEST;
@@ -265,14 +271,41 @@ pub const fn output() -> usize {
 ///
 /// The transfer's own fields are published as data, so L1 bounds those; these
 /// three are derived inside the circuit and nothing outside sees them.
-const RANGED: [(usize, usize); 3] = [
+/// The whole supply, as the state implementation defines it, in two limbs.
+pub const MAX_MONEY: u64 = 21_000_000 * 100_000_000;
+pub const MAX_MONEY_LO: u64 = MAX_MONEY & ((1 << LIMB_BITS) - 1);
+pub const MAX_MONEY_HI: u64 = MAX_MONEY >> LIMB_BITS;
+
+/// Bits a balance's high limb needs, which is what MAX_MONEY's own high limb
+/// takes.
+pub const HIGH_BITS: usize = 21;
+
+const RANGED: [(usize, usize); 6] = [
     (TOTAL, LIMB_BITS as usize),
     (SENDER_NEW, LIMB_BITS as usize),
     (RECIPIENT_NEW, LIMB_BITS as usize),
+    // The recipient's balance is the one that can grow, so it is the one that
+    // can pass the supply. Its high limb is bounded here and the two limbs of
+    // what is left of the supply below, which together say
+    // `recipient_new <= MAX_MONEY` exactly.
+    (RECIPIENT_NEW + 1, HIGH_BITS),
+    (ROOM, LIMB_BITS as usize),
+    (ROOM + 1, HIGH_BITS),
 ];
 
-/// Bits the range check covers: the low limb of each derived value.
-pub const RANGE_BITS: usize = RANGED.len() * LIMB_BITS as usize;
+/// Where each range-checked value's bits start, and how many bits in all.
+const fn range_offset(k: usize) -> usize {
+    let mut at = 0;
+    let mut i = 0;
+    while i < k {
+        at += RANGED[i].1;
+        i += 1;
+    }
+    at
+}
+
+/// Bits the range check covers, one a row from the sender's first row on.
+pub const RANGE_BITS: usize = range_offset(RANGED.len());
 
 /// Where the signature's markers start among the preprocessed columns.
 const SIG_MARKS: usize = 16 + RANGED.len();
@@ -478,12 +511,15 @@ impl BaseAir<F> for TransferAir {
         // row of the sender's update onward.
         let weight_of = |row: usize| -> F {
             let within = row % ROWS_PER_TRANSFER;
-            if (SENDER_BASE..SENDER_BASE + RANGE_BITS).contains(&within) {
-                let n = within - SENDER_BASE;
-                F::from_u64(1 << (n % LIMB_BITS as usize))
-            } else {
-                F::ZERO
+            if !(SENDER_BASE..SENDER_BASE + RANGE_BITS).contains(&within) {
+                return F::ZERO;
             }
+            let n = within - SENDER_BASE;
+            let k = (0..RANGED.len())
+                .rev()
+                .find(|&k| range_offset(k) <= n)
+                .expect("a range bit belongs to some value");
+            F::from_u64(1 << (n - range_offset(k)))
         };
         let transfer_of = |row: usize| row / ROWS_PER_TRANSFER;
         for row in 0..self.transfers * ROWS_PER_TRANSFER {
@@ -508,7 +544,7 @@ impl BaseAir<F> for TransferAir {
             cells[14] = F::from_bool((row + 1) % ROWS_PER_TRANSFER == 0);
             let within = row % ROWS_PER_TRANSFER;
             for k in 0..RANGED.len() {
-                let last = SENDER_BASE + (k + 1) * LIMB_BITS as usize - 1;
+                let last = SENDER_BASE + range_offset(k + 1) - 1;
                 cells[15 + k] = F::from_bool(within == last);
             }
             cells[15 + RANGED.len()] = F::from_bool(
@@ -613,8 +649,10 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
                     * (at(&local, TOTAL, 0) - at(&local, AMOUNT, 0) - at(&local, FEE, 0)
                         + carry.clone() * scale.clone()),
             );
-            // No carry out of the top limb: a balance is under MAX_MONEY, so a
-            // high limb is under 2^21 and this cannot reach a scale.
+            // No carry out of the top limb. A balance is at most MAX_MONEY,
+            // which the recipient's bound below now proves rather than
+            // assumes, so a high limb is under 2^21 and this cannot reach a
+            // scale.
             builder.assert_zero(
                 gate * (at(&local, TOTAL, 1) - at(&local, AMOUNT, 1) - at(&local, FEE, 1) - carry),
             );
@@ -889,6 +927,43 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
             );
         }
 
+        // --- the supply ----------------------------------------------------------
+        //
+        // The recipient's balance is the only one a transfer can grow, so it is
+        // the only one that can pass MAX_MONEY. The state implementation
+        // rejects that, and until this was here a batch could prove a
+        // transition the state would refuse.
+        //
+        // Stated as a subtraction rather than a comparison, because a balance
+        // is fifty-one bits and the field is thirty-one: what is left of the
+        // supply is computed limb by limb with a borrow, and both of its limbs
+        // are range-checked above, which is what says the subtraction did not
+        // go below zero. The recipient's own high limb is checked too, so that
+        // the equations cannot be satisfied by reading it as a field element
+        // that wrapped.
+        //
+        // The borrow sits in the sender's borrow column, which that row does
+        // not use: this is the recipient's row.
+        {
+            let gate = mark.recipient_arith.clone();
+            let borrow: AB::Expr = local[SENDER_BORROW].into();
+            builder.assert_zero(gate.clone() * borrow.clone() * (AB::Expr::ONE - borrow.clone()));
+            builder.assert_zero(
+                gate.clone()
+                    * (AB::Expr::from_u64(MAX_MONEY_LO)
+                        - at(&local, RECIPIENT_NEW, 0)
+                        + borrow.clone() * scale.clone()
+                        - at(&local, ROOM, 0)),
+            );
+            builder.assert_zero(
+                gate
+                    * (AB::Expr::from_u64(MAX_MONEY_HI)
+                        - at(&local, RECIPIENT_NEW, 1)
+                        - borrow
+                        - at(&local, ROOM, 1)),
+            );
+        }
+
         // --- the range checks -------------------------------------------------
         let accumulated = at(&local, RACC, 0) + rbit * mark.weight.clone();
         for (k, end) in mark.limb_end.iter().enumerate() {
@@ -1106,6 +1181,7 @@ pub fn prepare(
     signer: &Signer,
     tx: &Transfer,
 ) -> Witness {
+
     let old_root = tree.root();
     let sender_before = tree.account(tx.sender_id);
     let recipient_before_read = tree.account(tx.recipient_id);
@@ -1201,6 +1277,24 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
                 carried[SENDER_NEW + i] = F::from_u64(limb(w.sender_after.balance, i));
                 carried[RECIPIENT_NEW + i] = F::from_u64(limb(w.recipient_after.balance, i));
             }
+            // What is left of the supply once the recipient is paid, limb by
+            // limb with a borrow. A balance over MAX_MONEY makes the high
+            // limb negative, which lands in the field as a value far wider
+            // than twenty-one bits, so the range check refuses it. Written
+            // without a panic on purpose: a trace generator's answer to a
+            // witness the rules reject is a trace that cannot satisfy them,
+            // not a crash, or the circuit could never be tested against one.
+            let paid = w.recipient_after.balance;
+            let short = limb(MAX_MONEY, 0) < limb(paid, 0);
+            carried[ROOM] = F::from_u64(
+                limb(MAX_MONEY, 0) + if short { 1 << LIMB_BITS } else { 0 } - limb(paid, 0),
+            );
+            let high = limb(MAX_MONEY, 1) as i64 - limb(paid, 1) as i64 - i64::from(short);
+            carried[ROOM + 1] = if high >= 0 {
+                F::from_u64(high as u64)
+            } else {
+                -F::from_u64(high.unsigned_abs())
+            };
             carried[NONCE] = F::from_u32(w.tx.nonce);
             carried[MID_ROOT..MID_ROOT + DIGEST].copy_from_slice(&w.mid_root);
             carried[AUTH_ROOT..AUTH_ROOT + DIGEST]
@@ -1221,11 +1315,14 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
         let mut weight = F::ZERO;
         if r != Region::Padding && (SENDER_BASE..SENDER_BASE + RANGE_BITS).contains(&within) {
             let n = within - SENDER_BASE;
-            let (col, _) = RANGED[n / LIMB_BITS as usize];
-            let value = carried[col].as_canonical_u32();
-            let b = (value >> (n % LIMB_BITS as usize)) & 1;
-            values[start + RBIT] = F::from_u32(b);
-            weight = F::from_u64(1 << (n % LIMB_BITS as usize));
+            let k = (0..RANGED.len())
+                .rev()
+                .find(|&k| range_offset(k) <= n)
+                .expect("a range bit belongs to some value");
+            let bit = n - range_offset(k);
+            let value = carried[RANGED[k].0].as_canonical_u32();
+            values[start + RBIT] = F::from_u32((value >> bit) & 1);
+            weight = F::from_u64(1 << bit);
         }
 
         let which = match r {
@@ -1274,6 +1371,12 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
                     // exactly when the low limbs do not subtract cleanly.
                     let borrow = u64::from(limb(before, 0) != limb(after, 0) + limb(delta, 0));
                     values[start + col] = F::from_u64(borrow);
+                    if !sender {
+                        // The borrow for `MAX_MONEY - recipient_new`, in the
+                        // sender's borrow column, which this row does not use.
+                        let short = limb(MAX_MONEY, 0) < limb(w.recipient_after.balance, 0);
+                        values[start + SENDER_BORROW] = F::from_bool(short);
+                    }
                 }
                 let mut state = [F::ZERO; WIDTH];
                 match offset {
@@ -1428,7 +1531,10 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
         };
         if r != Region::Padding {
             let n = within.wrapping_sub(SENDER_BASE);
-            if within >= SENDER_BASE && n < RANGE_BITS && (n + 1) % LIMB_BITS as usize == 0 {
+            if within >= SENDER_BASE
+                && n < RANGE_BITS
+                && (1..=RANGED.len()).any(|k| n + 1 == range_offset(k))
+            {
                 racc = F::ZERO;
             }
         }
@@ -1490,8 +1596,33 @@ mod tests {
     /// The range bits have to fit in the rows before the row that checks them.
     #[test]
     fn the_range_bits_fit() {
-        assert_eq!(RANGE_BITS, 90);
+        // Three derived values at thirty bits, the recipient's high limb at
+        // twenty-one, and both limbs of what is left of the supply.
+        assert_eq!(RANGE_BITS, 3 * 30 + 21 + 30 + 21);
         assert!(SENDER_BASE + RANGE_BITS <= ROWS_PER_TRANSFER);
+    }
+
+    /// The supply splits into the two limbs the circuit compares against, and
+    /// its high limb fits the width the range check gives it.
+    #[test]
+    fn the_supply_splits_into_its_limbs() {
+        assert_eq!(MAX_MONEY, 2_100_000_000_000_000);
+        assert_eq!(
+            MAX_MONEY_HI * (1 << LIMB_BITS) + MAX_MONEY_LO,
+            MAX_MONEY
+        );
+        assert!(MAX_MONEY_HI < (1 << HIGH_BITS));
+        assert!(MAX_MONEY_LO < (1 << LIMB_BITS));
+    }
+
+    /// Every range-checked value gets a slot of its own, in order, with no
+    /// overlap: the markers the preprocessed trace writes depend on it.
+    #[test]
+    fn the_range_slots_do_not_overlap() {
+        for k in 0..RANGED.len() {
+            assert_eq!(range_offset(k + 1) - range_offset(k), RANGED[k].1);
+        }
+        assert_eq!(range_offset(RANGED.len()), RANGE_BITS);
     }
 
     /// Regions tile a transfer with nothing left over.

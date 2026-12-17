@@ -870,10 +870,10 @@ transfers. The circuit says that ceiling is unreachable without recursion
 | Transfers | Trace rows | Blowup | Prove | Bytes a transfer | Transfers a block | Core-seconds a transfer |
 |---|---|---|---|---|---|---|
 | 1 | 1,024 | 5 | 0.21 s | 95,298 | 46 | 0.42 |
-| 32 | 32,768 | 5 | 11.3 s | 4,634 | 949 | 0.70 |
-| 99 | 65,536 | 5 | 21.1 s | 1,584 | 2,745 | 0.43 |
-| 198 | 131,072 | 2 | 6.9 s | 1,487 | 2,920 | 0.07 |
-| 396 | 262,144 | 1 | 18.5 s | 1,273 | **3,399** | 0.09 |
+| 32 | 32,768 | 5 | 9.8 s | 4,628 | 951 | 0.61 |
+| 99 | 65,536 | 5 | 20.7 s | 1,596 | 2,724 | 0.42 |
+| 198 | 131,072 | 2 | 7.1 s | 1,488 | 2,917 | 0.07 |
+| 396 | 262,144 | 1 | 18.4 s | 1,317 | **3,289** | 0.09 |
 
 The query count rises as the blowup falls, so that every row is at a
 comparable soundness level: 20 queries at blowup 5, 50 at 2, 100 at 1. Proving
@@ -891,7 +891,7 @@ Reaching 30 bytes a transfer would need roughly 17,000 in one proof, about 11
 million rows, some forty times what fits. **That is the case for recursion, and
 it is quantified now rather than assumed.**
 
-What v1 is worth without it: about 3,400 transfers a block, which at 600-second
+What v1 is worth without it: about 3,300 transfers a block, which at 600-second
 spacing is 5.6 transfers a second against L1's own 1.4. A four-fold improvement
 rather than the sixty-fold the data ceiling suggested. The sixty-fold is still
 there; it is behind recursion.
@@ -935,7 +935,8 @@ across a boundary two adjacent rows already share.
 
 ### What it cost
 
-Nothing that shows in the throughput:
+Nothing that showed in the throughput. Measured on its own, before the supply
+bound of section 19 was added on top:
 
 | | before | after |
 |---|---:|---:|
@@ -943,23 +944,50 @@ Nothing that shows in the throughput:
 | preprocessed columns | 19 | 38 |
 | rows a transfer | 661 | 661 |
 | 396-transfer proof | 510,529 B | 504,217 B |
-| transfers a block | 3,358 | **3,399** |
+| transfers a block | 3,358 | 3,399 |
 
 The 512 signature rows and the 20 key-path rows were already in the 661,
 running honest permutations with nothing said about them, so their trace area
 was already spent. Constraining them added eight carried columns, two witness
 columns inside rows the signature already had, and nineteen preprocessed
-markers. The per-transfer figures reported earlier were therefore not
-optimistic, and the headline -- about 3,400 transfers a block, 5.6 a second
-against L1's 1.4 -- stands with authorisation actually proved.
+markers. The per-transfer figures reported before any of this were therefore
+not optimistic: authorisation was already paid for in rows, and proving it
+changed the headline by about one per cent.
 
-### What is still missing
+## 19. The supply bound
 
-Nothing stops the recipient's balance exceeding MAX_MONEY, which the state
-implementation rejects. The range check bounds each new balance's low limb to
-thirty bits; the high limbs and the comparison against the supply are not there
-yet. The row budget anticipated it -- the 153 bits the comment in the circuit
-mentions are three low limbs of thirty and three high limbs of twenty-one --
-so it is an extension of the existing bit-a-row check rather than a new region.
-Until it lands, a batch could in principle prove a transition the state
-implementation would refuse.
+The recipient's balance is the only one a transfer can grow, so it is the only
+one that can pass MAX_MONEY. The sender's can only fall, and the total it pays
+is bounded above by what the sender had; so if the state starts within the
+supply, checking the recipient keeps it there, and that induction is the whole
+argument. The state implementation refuses an over-supply balance at
+`StateTree::set`, and until this was in the circuit a batch could prove a
+transition the state would then refuse to apply.
+
+It is stated as a subtraction rather than a comparison, because a balance is
+fifty-one bits and the field is thirty-one. What is left of the supply is
+computed limb by limb with a borrow, and both of its limbs are range-checked,
+which is what says the subtraction did not go below zero. The recipient's own
+high limb is checked too, so the equations cannot be satisfied by reading it as
+a field element that wrapped.
+
+The low limb alone would not have done it, and the test says so: paying one
+unit over the supply wraps that limb to a perfectly legal thirty-bit value, and
+the row that catches the forgery is the one where the high limb's bits are all
+in. The test asserts that row, so it cannot quietly start passing for another
+reason.
+
+This took the range check from 90 bits to 162, which is 72 more rows of the two
+bit columns the circuit already had spare. No row was added. The two new
+carried columns are paid on all 661 rows, and that is where the cost sits:
+
+| | before | after |
+|---|---:|---:|
+| main trace columns | 376 | 378 |
+| preprocessed columns | 38 | 41 |
+| range-checked bits | 90 | 162 |
+| 396-transfer proof | 504,217 B | 521,377 B |
+| transfers a block | 3,399 | **3,289** |
+
+About three per cent of throughput for a rule the state implementation already
+enforces, which makes the two agree on what a valid transition is.

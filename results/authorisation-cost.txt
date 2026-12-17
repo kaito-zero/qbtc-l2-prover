@@ -26,6 +26,38 @@ Constraining them added eight carried columns, two witness columns inside rows
 the signature already had, and nineteen preprocessed markers.
 
 Which means the batching numbers reported earlier were not optimistic. They
-already carried the signature's cost in rows, and the figure that mattered --
-about 3,400 transfers a block, 5.6 a second against L1's 1.4 -- stands with
-authorisation actually proved.
+already carried the signature's cost in rows, so proving authorisation moved
+the headline by about one per cent.
+
+---
+
+The supply bound, added after the above.
+
+The recipient's balance is the only one a transfer can grow, so it is the only
+one that can pass MAX_MONEY. The state implementation refuses that at
+`StateTree::set`; the circuit did not, so a batch could prove a transition the
+state would then refuse to apply.
+
+It is stated as a subtraction, not a comparison, because a balance is 51 bits
+and the field is 31: what is left of the supply is computed limb by limb with
+a borrow, and both limbs are range-checked, which is what says the subtraction
+did not go below zero. The recipient's own high limb is checked too, so the
+equations cannot be satisfied by reading it as a field element that wrapped.
+The low limb alone would not do it: paying one unit over wraps that limb to a
+legal thirty-bit value, and it is the high limb that catches it.
+
+                              before    after    change
+  main trace columns             376      378     +2
+  preprocessed columns            38       41     +3
+  range-checked bits              90      162     +72
+  rows a transfer                661      661     none
+
+  396 transfers, blowup 1, 100 queries
+    proof bytes                504217   521377    +3.4%
+    bytes a transfer             1273     1317
+    transfers a 4.43 MB block    3399     3289     -3.2%
+
+So the bound costs about three per cent of throughput. The extra 72 range bits
+take 72 more rows of the RBIT and RACC columns, which the 661 already had
+spare, so no row was added -- but the two new carried columns are paid on all
+661 rows, and that is where the three per cent goes.

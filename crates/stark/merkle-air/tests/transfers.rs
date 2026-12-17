@@ -15,7 +15,7 @@ use qbtc_l2_merkle_air::transfer::{
     ACTIVE, AUTH_ROOT, DIGITS_PER_ELEMENT, NONCE, PATH_LEVELS, ROWS_PER_TRANSFER,
     ROWS_PER_CHAIN, SENDER_BORROW, SENDER_NEW, SIGNATURE_BASE, SIGNATURE_ROWS,
     SLOTS_PER_ELEMENT, SPARE_ELEMENTS, STEPS, TOTAL, TransferAir, WIDTH_COLS, Witness,
-    generate_trace, prepare, tweak,
+    MAX_MONEY, RANGE_BITS, generate_trace, prepare, tweak,
 };
 use qbtc_l2_state::hash::Hasher;
 use qbtc_l2_state::keytree::Signer;
@@ -416,4 +416,118 @@ fn a_gap_in_a_chain_is_refused() {
 #[test]
 fn a_corrupted_key_tree_root_is_refused() {
     assert_rejected("the key tree root", AUTH_ROOT, 1);
+}
+
+// --- the supply -------------------------------------------------------------
+
+/// A state whose recipient sits one hundred short of the whole supply, so a
+/// payment of exactly a hundred reaches it and anything more passes it.
+fn at_the_supply() -> (Hasher, Signer, StateTree, [F; 8]) {
+    let h = Hasher::new();
+    let mut tree = StateTree::new(&h, PATH_LEVELS as u32);
+    let sk = signer(0, 1);
+    let mut sender = Account::empty();
+    sender.balance = 1_000_000;
+    sender.l2_auth_root = sk.root();
+    tree.set(&h, SENDER, sender);
+    let mut recipient = Account::empty();
+    recipient.balance = MAX_MONEY - 100;
+    tree.set(&h, RECIPIENT, recipient);
+    let old_root = tree.root();
+    (h, sk, tree, old_root)
+}
+
+/// Paid to exactly MAX_MONEY, which has to be allowed, or the bound would be
+/// off by one and would reject honest transfers.
+#[test]
+fn paying_a_recipient_to_exactly_the_supply_is_allowed() {
+    let (h, sk, mut tree, old_root) = at_the_supply();
+    let tx = Transfer {
+        sender_id: SENDER,
+        recipient_id: RECIPIENT,
+        amount: 100,
+        fee: FEE,
+        nonce: 0,
+    };
+    let witness = prepare(&mut tree, &h, &sk, &tx);
+    assert_eq!(witness.recipient_after.balance, MAX_MONEY);
+    let new_root = tree.root();
+    let trace = generate_trace(&[witness]);
+    check_constraints(&TransferAir::new(1), &trace, &public(old_root, new_root));
+}
+
+/// One unit past it, and the circuit has to refuse.
+///
+/// Nothing else about the transfer is wrong: the sender covers it, the
+/// arithmetic balances, the roots follow from the leaves, and the signature is
+/// the sender's. The state implementation refuses this at `StateTree::set`,
+/// which is why the test climbs the paths itself rather than ask the tree to
+/// hold a balance it will not hold. Until the supply bound was in the circuit,
+/// a batch could prove a transition the state would then refuse to apply.
+#[test]
+fn paying_a_recipient_past_the_supply_is_refused() {
+    let (h, sk, mut tree, old_root) = at_the_supply();
+    let tx = Transfer {
+        sender_id: SENDER,
+        recipient_id: RECIPIENT,
+        amount: 100,
+        fee: FEE,
+        nonce: 0,
+    };
+    let mut w = prepare(&mut tree, &h, &sk, &tx);
+    // One more unit to the recipient, taken out of the fee rather than paid
+    // by the sender. The sender's total is unchanged, so its leaf, its path
+    // and the root between the two updates all stay exactly as they were:
+    // the recipient's balance is the only thing in the transfer that moves,
+    // and the supply is the only rule it breaks.
+    w.tx.amount += 1;
+    w.tx.fee -= 1;
+    w.recipient_after.balance += 1;
+    assert_eq!(w.recipient_after.balance, MAX_MONEY + 1);
+    // The transaction digest covers the amount, so the signature has to be
+    // over the amount the forger is actually claiming.
+    let signed = sk.sign(&h, &w.tx.digest(&h), 0);
+    w.signature = signed.signature;
+    w.digits = signed.digits;
+    w.signature_public_key = signed.public_key;
+    let new_root = climb(&h, RECIPIENT, w.recipient_after.hash(&h), &w.recipient_siblings);
+
+    let trace = generate_trace(&[w]);
+    let air = TransferAir::new(1);
+    let pv = public(old_root, new_root);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &pv));
+    std::panic::set_hook(hook);
+    let payload = result.expect_err("the circuit accepted a balance past the supply");
+    let reason = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_default();
+    // The low limb of what is left of the supply wraps to a legal thirty-bit
+    // value, so it is the high limb that has to catch this, on the row where
+    // its bits are all in. If this ever reports another row, the bound is
+    // being enforced by accident.
+    let checked = 1 + RANGE_BITS - 1;
+    assert!(
+        reason.contains(&format!("row {checked}")),
+        "expected the supply's high limb at row {checked} to catch it, got: {reason}"
+    );
+}
+
+/// Rebuild a root from a leaf and its siblings, which is what the tree does
+/// internally and what this file needs when the tree will not hold the leaf.
+fn climb(h: &Hasher, id: u32, leaf: [F; 8], siblings: &[[F; 8]]) -> [F; 8] {
+    let mut digest = leaf;
+    let mut index = u64::from(id);
+    for sibling in siblings {
+        digest = if index & 1 == 0 {
+            h.compress(digest, *sibling)
+        } else {
+            h.compress(*sibling, digest)
+        };
+        index >>= 1;
+    }
+    digest
 }
