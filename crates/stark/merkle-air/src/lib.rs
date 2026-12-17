@@ -1,25 +1,23 @@
-//! A STARK over Poseidon2 Merkle paths: the exit circuit, and the first thing
-//! in this repository that proves a statement about L2 state rather than
-//! counting what such a proof would cost.
+//! STARKs over the QBTC L2 state: the circuits, rather than estimates of what
+//! they would cost.
 //!
-//! The statement is: for a public state root, the prover knows a leaf and a
-//! path to that root, for each of some number of paths proved together. That is
-//! the hashing half of a forced exit. The other half, binding each leaf to the
-//! account and amount being withdrawn, needs per-exit public data and comes
-//! next.
+//! Four of them, each proving a piece of the L2 against the state
+//! implementation in `qbtc-l2-state` rather than against itself:
 //!
-//! Batching is the reason the circuit is shaped this way. One row is one level,
-//! so N paths of depth D is N*D rows and one proof, and `results/` shows what
-//! that is worth: a thousand exits in one proof costs 2.9x the proof of one.
+//! - [`exit`] proves a batch of forced exits against a public state root and a
+//!   public digest over the exit list.
+//! - [`chain`] proves a WOTS+ signature, with the digits tied to the message.
+//! - [`update`] proves one account moving from an old state root to a new one,
+//!   which is the piece a transfer is built from twice.
+//! - [`canonical`] is the gadget for splitting a digest element into the thirty
+//!   bits the message uses and the bit above them.
+//!
+//! All four spend one width-16 Poseidon2 permutation a row and differ only in
+//! the columns around it, which [`perm`] holds.
 
-pub mod air;
-pub mod columns;
-pub mod perm;
 pub mod canonical;
 pub mod chain;
 pub mod config;
-pub mod trace;
+pub mod exit;
+pub mod perm;
 pub mod update;
-
-pub use air::MerklePathAir;
-pub use trace::{Opening, exit_digest, generate_trace};

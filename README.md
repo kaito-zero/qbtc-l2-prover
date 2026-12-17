@@ -146,38 +146,42 @@ accounting. Who receives them is still open.
 
 ## Fourth result: the exit circuit
 
-`crates/stark/merkle-air` is the forced-exit circuit — the first thing here that
-proves a statement about L2 state rather than costing one. Against a public
-state root and a public digest over the exit list, it proves that the prover
-knows a leaf and a path to that root for each exit in a batch, and that each
-exit's account index and leaf are what the published list says.
+`crates/stark/merkle-air`'s `exit` module proves a batch of forced exits against
+a public state root and a public digest over the exit list. Thirty-four rows an
+exit: two to hash the leaf, one for the record, thirty for the path, one to fold
+the record into the batch digest.
 
-An exit is 32 rows: a record row that hashes the index with the leaf, 30 path
-rows of one Poseidon2 permutation each, and an accumulator row that folds the
-record into the batch digest. That 32 is why the tree depth is 30 — the trace
-height must be a power of two and the row markers are periodic with the exit as
-their period. Depth 30 is 1.07 billion accounts.
+The record sits between the leaf's two compressions so that everything it has to
+agree with is one row away. Its balance and the first five limbs of its owner
+are in the leaf's first block, the row before; the last four are in the leaf's
+last block, the row after. Anywhere else those thirteen elements would need
+columns of their own.
 
-Its tests run against the state implementation rather than against themselves: a
-trace built from a real tree's paths has to end at that tree's real root, the
-digest the trace produces has to equal the one L1 would compute from the
-records, and paths from two different trees must not batch together.
+Hashing the leaf in-circuit rather than taking it as witness is what lets L1
+work from the payout output alone, instead of also being handed the leaf counter
+and the auth root to recompute the leaf with. Forty bytes an exit, for two
+compressions.
 
-At a FRI blowup of 5 a single exit is **51.1 KB in 15 ms**
-(`results/exit-proof-size.tsv`). Batching (`results/exit-batching.tsv`):
+Thirty-four is not a power of two, so the row markers are a preprocessed trace
+rather than periodic columns, and that turned out to pay twice. With periodic
+markers a batch had to be a power of two because the trace height is; now only
+the height does, so a batch can be chosen to *fill* one
+(`results/exit-batching.tsv`):
 
-| Exits | Proof | Per exit | Exits per block |
-|---|---|---|---|
-| 1 | 51.1 KB | 51.1 KB | 85 |
-| 32 | 81.2 KB | 2.5 KB | 1,728 |
-| 1,024 | 122.2 KB | 0.119 KB | 35,840 |
+| Exits | Work rows | Waste | Prove | Proof | L1 bytes an exit | Exits a block |
+|---|---|---|---|---|---|---|
+| 1,024 | 34,816 | 47% | 21.4 s | 147.4 KB | 192 | 23,028 |
+| 1,927 | 65,518 | 0% | 21.3 s | 147.3 KB | 123 | 35,939 |
 
-A thousand-fold more exits cost 2.4x the proof, because FRI grows with the log
-of the trace length while per-query openings do not grow at all — 429x cheaper
-per exit. For the case this feature exists for — a hundred thousand accounts
-leaving after a sequencer disappears — that is **eight days against half an
-hour**. The exit circuit has to take a batch, and it has to be specified before
-the L1 verifier's interface is frozen in consensus.
+Same proof, same time, 88% more exits. Against the first version of this circuit
+that is 203 bytes an exit down to 123, and about 21,800 exits a block up to
+35,939. One exit on its own got 15% worse, which matters for a single
+censorship-forcing exit and is the trade being made.
+
+Its tests run against the state implementation: a trace built from a real tree
+has to reach that tree's root, the digest it produces has to equal the one L1
+would compute from the records, and accounts from two different trees must not
+batch together.
 
 ## Fifth result: the WOTS+ chains, and what a transfer batch costs
 

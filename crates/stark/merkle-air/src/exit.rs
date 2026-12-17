@@ -1,0 +1,526 @@
+//! The forced-exit circuit.
+//!
+//! Against a public state root and a public digest over the exit list, it proves
+//! for every exit in a batch: the prover knows an account whose leaf is at the
+//! public index under the root, and the account id, balance and owner it is
+//! claiming are the ones the published list says.
+//!
+//! ## Why the leaf is hashed here rather than taken as witness
+//!
+//! The first version committed `hash(index, leaf)` with the leaf as witness,
+//! which left L1 recomputing the leaf to check the digest, so L1 needed the
+//! whole preimage: counter and L2 auth root on top of the balance and owner it
+//! already reads from the payout output. Forty bytes an exit, against a proof
+//! share of about 122.
+//!
+//! Hashing the leaf here and committing `hash(index, balance, owner)` instead
+//! costs two compressions an exit and saves L1 those forty bytes. At a 4.43 MB
+//! usable block that is roughly 26,000 exits rather than 21,800.
+//!
+//! ## Shape
+//!
+//! Thirty-four rows an exit:
+//!
+//! ```text
+//!   0  leaf, first compression
+//!   1  the exit record: index, balance and owner
+//!   2  leaf, second compression
+//!   3  path, level 0
+//!  ...
+//!  32  path, level 29
+//!  33  fold the record into the batch digest
+//! ```
+//!
+//! The record sits between the leaf's two compressions so that everything it
+//! has to agree with is one row away. Its balance and the first five limbs of
+//! its owner come from the leaf's first block, which is the row before it; the
+//! last four limbs of the owner come from the leaf's last block, which is the
+//! row after. Put anywhere else it would need those thirteen elements carried
+//! in columns of their own.
+//!
+//! ## Why the row markers are preprocessed rather than periodic
+//!
+//! Thirty-four is not a power of two, and a periodic column's period has to
+//! divide the trace height. A preprocessed column can hold any pattern, which
+//! also frees the batch size: with periodic markers a batch had to be a power
+//! of two because the height is, while here only the height does, so a batch
+//! can be chosen to fill the trace. 65,536 rows holds 1,927 exits at
+//! thirty-four rows each rather than 1,024 at a sixty-four row period.
+//!
+//! The cost is a second committed trace, seven columns against the main trace's
+//! 326, so each query opens a few percent more.
+
+use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
+use p3_field::PrimeCharacteristicRing;
+use p3_matrix::dense::RowMajorMatrix;
+use p3_mersenne_31::Mersenne31 as F;
+use qbtc_l2_state::hash::{DIGEST_ELEMS, Digest, Hasher};
+use qbtc_l2_state::state::{Account, LEAF_ELEMS, StateTree};
+
+use crate::perm::{self, DIGEST, WIDTH};
+
+/// Levels in the state tree.
+pub const PATH_LEVELS: usize = 30;
+
+/// Rows one exit occupies.
+pub const ROWS_PER_EXIT: usize = 3 + PATH_LEVELS + 1;
+
+/// Row positions within an exit.
+pub const LEAF_FIRST_ROW: usize = 0;
+pub const RECORD_ROW: usize = 1;
+pub const LEAF_SECOND_ROW: usize = 2;
+pub const FIRST_PATH_ROW: usize = 3;
+pub const LAST_PATH_ROW: usize = FIRST_PATH_ROW + PATH_LEVELS - 1;
+pub const ACC_ROW: usize = ROWS_PER_EXIT - 1;
+
+/// Where the owner's public key hash starts in the leaf preimage, and how many
+/// limbs it takes.
+const PKH_START: usize = 11;
+const PKH_LIMBS: usize = LEAF_ELEMS - PKH_START;
+
+/// Limbs of the owner that live in the leaf's first block, and so in the
+/// record's.
+const PKH_IN_FIRST: usize = 2 * DIGEST - PKH_START;
+
+/// The digest climbing the path, and the leaf hash's intermediate before it.
+pub const CUR: usize = 0;
+
+/// This exit's record, carried from the record row to the fold row.
+pub const RECORD: usize = CUR + DIGEST;
+
+/// The batch digest entering this row.
+pub const ACC: usize = RECORD + DIGEST;
+
+/// Which side the running digest sits on at this level.
+pub const BIT: usize = ACC + DIGEST;
+
+/// The part of the index not yet consumed.
+pub const IDX: usize = BIT + 1;
+
+/// Where the permutation's own columns start.
+pub const PERM: usize = IDX + 1;
+
+/// The permutation's inputs.
+pub const INPUTS: usize = PERM;
+
+/// Total columns.
+pub const WIDTH_COLS: usize = PERM + perm::COLUMNS;
+
+/// The digest this row's permutation produced.
+pub const fn output() -> usize {
+    perm::output(PERM)
+}
+
+/// Preprocessed columns, in the order [`Marks::read`] expects.
+pub const PREPROCESSED_COLS: usize = 7;
+
+/// Proves a batch of forced exits.
+///
+/// The batch size is fixed at construction because the preprocessed trace has
+/// to be as tall as the main one.
+#[derive(Clone, Copy, Debug)]
+pub struct ExitAir {
+    exits: usize,
+}
+
+impl ExitAir {
+    /// # Panics
+    ///
+    /// If `exits` is zero, or if the rows it needs do not fit a power of two
+    /// the caller can prove over.
+    pub fn new(exits: usize) -> Self {
+        assert!(exits > 0, "no exits to prove");
+        Self { exits }
+    }
+
+    pub const fn exits(&self) -> usize {
+        self.exits
+    }
+
+    /// Rows the trace must have: the work, rounded up to a power of two.
+    pub fn height(&self) -> usize {
+        (self.exits * ROWS_PER_EXIT).next_power_of_two()
+    }
+
+    /// The largest batch that fits a trace of `height` rows with nothing
+    /// wasted but the remainder.
+    pub const fn batch_filling(height: usize) -> usize {
+        height / ROWS_PER_EXIT
+    }
+}
+
+/// Which kind of row this is. Every marker is zero on the padding rows past the
+/// last exit, so nothing but the permutation is asked of them.
+struct Marks<E> {
+    leaf_first: E,
+    record: E,
+    leaf_second: E,
+    path: E,
+    path_last: E,
+    acc: E,
+    /// The fold row of the last real exit, where the batch digest is complete.
+    final_acc: E,
+}
+
+impl<E: Clone> Marks<E> {
+    fn read(values: &[E]) -> Self {
+        Self {
+            leaf_first: values[0].clone(),
+            record: values[1].clone(),
+            leaf_second: values[2].clone(),
+            path: values[3].clone(),
+            path_last: values[4].clone(),
+            acc: values[5].clone(),
+            final_acc: values[6].clone(),
+        }
+    }
+}
+
+impl BaseAir<F> for ExitAir {
+    fn width(&self) -> usize {
+        WIDTH_COLS
+    }
+
+    fn main_next_row_columns(&self) -> Vec<usize> {
+        (CUR..CUR + 3 * DIGEST)
+            .chain(core::iter::once(IDX))
+            .chain(INPUTS..INPUTS + WIDTH)
+            .collect()
+    }
+
+    fn preprocessed_width(&self) -> usize {
+        PREPROCESSED_COLS
+    }
+
+    fn preprocessed_trace(&self) -> Option<RowMajorMatrix<F>> {
+        let height = self.height();
+        let last_real = (self.exits - 1) * ROWS_PER_EXIT + ACC_ROW;
+        let mut values = vec![F::ZERO; height * PREPROCESSED_COLS];
+        for row in 0..self.exits * ROWS_PER_EXIT {
+            let within = row % ROWS_PER_EXIT;
+            let cells = &mut values[row * PREPROCESSED_COLS..(row + 1) * PREPROCESSED_COLS];
+            cells[0] = F::from_bool(within == LEAF_FIRST_ROW);
+            cells[1] = F::from_bool(within == RECORD_ROW);
+            cells[2] = F::from_bool(within == LEAF_SECOND_ROW);
+            cells[3] = F::from_bool((FIRST_PATH_ROW..=LAST_PATH_ROW).contains(&within));
+            cells[4] = F::from_bool(within == LAST_PATH_ROW);
+            cells[5] = F::from_bool(within == ACC_ROW);
+            cells[6] = F::from_bool(row == last_real);
+        }
+        Some(RowMajorMatrix::new(values, PREPROCESSED_COLS))
+    }
+
+    /// The state root, then the digest over the exit list.
+    fn num_public_values(&self) -> usize {
+        2 * DIGEST
+    }
+
+    fn max_constraint_degree(&self) -> Option<usize> {
+        Some(4)
+    }
+}
+
+impl<AB: AirBuilder<F = F>> Air<AB> for ExitAir {
+    fn eval(&self, builder: &mut AB) {
+        let main = builder.main();
+        let local = main.current_slice().to_vec();
+        let next = main.next_slice().to_vec();
+        let pre = builder.preprocessed().current_slice().to_vec();
+
+        let mark = Marks::<AB::Expr>::read(
+            &pre.iter().map(|&v| v.into()).collect::<Vec<_>>(),
+        );
+        let public: Vec<AB::Expr> = builder.public_values().iter().map(|&v| v.into()).collect();
+        let (root, digest) = public.split_at(DIGEST);
+
+        let at = |row: &[AB::Var], col: usize, i: usize| -> AB::Expr { row[col + i].into() };
+        let out = |row: &[AB::Var], i: usize| -> AB::Expr { row[output() + i].into() };
+
+        perm::eval(builder, &local, PERM);
+
+        let bit: AB::Expr = local[BIT].into();
+        builder.assert_bool(bit.clone());
+
+        // --- the leaf ---------------------------------------------------------
+        //
+        // Twenty elements in three blocks. The first two are compressed
+        // together on row 0; the third into that result on row 2. The account's
+        // own fields are witness, and what pins them down is that the digest
+        // they make has to climb to the public root.
+        for i in 0..DIGEST {
+            builder.assert_zero(
+                mark.leaf_second.clone() * (at(&local, INPUTS, i) - at(&local, CUR, i)),
+            );
+        }
+        // The third block is four elements, so the rest has to be zero or a
+        // prover could hide a second preimage in it.
+        for i in LEAF_ELEMS - 2 * DIGEST..DIGEST {
+            builder.assert_zero(mark.leaf_second.clone() * at(&local, INPUTS + DIGEST, i));
+        }
+
+        // --- the record -------------------------------------------------------
+        //
+        // Stated from the leaf's first row, which is the row before it: the
+        // record's balance and the limbs of its owner that live in this block
+        // have to be the leaf's.
+        {
+            let gate = mark.leaf_first.clone();
+            for limb in 0..2 {
+                builder.assert_zero(
+                    gate.clone() * (at(&next, INPUTS, 1 + limb) - at(&local, INPUTS, limb)),
+                );
+            }
+            for k in 0..PKH_IN_FIRST {
+                builder.assert_zero(
+                    gate.clone()
+                        * (at(&next, INPUTS, 3 + k) - at(&local, INPUTS, PKH_START + k)),
+                );
+            }
+        }
+        // And the rest of the owner is in the leaf's last block, which is the
+        // row after the record.
+        {
+            let gate = mark.record.clone();
+            for k in 0..PKH_LIMBS - PKH_IN_FIRST {
+                builder.assert_zero(
+                    gate.clone()
+                        * (at(&local, INPUTS + DIGEST, k) - at(&next, INPUTS + DIGEST, k)),
+                );
+            }
+            // The record's own padding.
+            for k in PKH_LIMBS - PKH_IN_FIRST..DIGEST {
+                builder.assert_zero(gate.clone() * at(&local, INPUTS + DIGEST, k));
+            }
+            // The index the record claims is the one the path will consume.
+            builder.assert_zero(gate * (at(&local, IDX, 0) - at(&local, INPUTS, 0)));
+        }
+
+        // --- the path ---------------------------------------------------------
+        for i in 0..DIGEST {
+            let left = at(&local, INPUTS, i);
+            let right = at(&local, INPUTS + DIGEST, i);
+            let cur = at(&local, CUR, i);
+            builder.assert_zero(
+                mark.path.clone() * (AB::Expr::ONE - bit.clone()) * (left.clone() - cur.clone()),
+            );
+            builder.assert_zero(mark.path.clone() * bit.clone() * (right - cur));
+        }
+        for i in 0..DIGEST {
+            builder.assert_zero(mark.path_last.clone() * (out(&local, i) - root[i].clone()));
+        }
+
+        // --- the fold ---------------------------------------------------------
+        for i in 0..DIGEST {
+            builder.assert_zero(
+                mark.acc.clone() * (at(&local, INPUTS, i) - at(&local, ACC, i)),
+            );
+            builder.assert_zero(
+                mark.acc.clone() * (at(&local, INPUTS + DIGEST, i) - at(&local, RECORD, i)),
+            );
+            builder.assert_zero(mark.final_acc.clone() * (out(&local, i) - digest[i].clone()));
+        }
+
+        // --- what carries between rows -----------------------------------------
+        let mut t = builder.when_transition();
+
+        // The running digest advances wherever it is produced: the leaf's two
+        // compressions and every path row but the last. The record row carries
+        // it instead, which is how the first compression's result reaches the
+        // second across the row between them.
+        let advance = mark.leaf_first.clone() + mark.leaf_second.clone()
+            + (mark.path.clone() - mark.path_last.clone());
+        for i in 0..DIGEST {
+            t.assert_zero(advance.clone() * (at(&next, CUR, i) - out(&local, i)));
+            t.assert_zero(
+                mark.record.clone() * (at(&next, CUR, i) - at(&local, CUR, i)),
+            );
+        }
+
+        // The record is written on its own row and read thirty-two rows later.
+        let record_carry = mark.leaf_second.clone() + mark.path.clone();
+        for i in 0..DIGEST {
+            t.assert_zero(mark.record.clone() * (at(&next, RECORD, i) - out(&local, i)));
+            t.assert_zero(
+                record_carry.clone() * (at(&next, RECORD, i) - at(&local, RECORD, i)),
+            );
+        }
+
+        // The batch digest stands still except on a fold row.
+        for i in 0..DIGEST {
+            t.assert_zero(mark.acc.clone() * (at(&next, ACC, i) - out(&local, i)));
+            t.assert_zero(
+                (AB::Expr::ONE - mark.acc.clone())
+                    * (at(&next, ACC, i) - at(&local, ACC, i)),
+            );
+        }
+
+        // The index reaches the path through the leaf's second row, and the
+        // path consumes it a bit at a time.
+        let idx: AB::Expr = local[IDX].into();
+        let next_idx: AB::Expr = next[IDX].into();
+        t.assert_zero(
+            (mark.record.clone() + mark.leaf_second.clone()) * (next_idx.clone() - idx.clone()),
+        );
+        t.assert_zero(
+            mark.path.clone() * (idx - bit - next_idx.clone() - next_idx),
+        );
+        // By the fold row every bit has been accounted for.
+        builder.assert_zero(mark.acc.clone() * at(&local, IDX, 0));
+
+        let mut first = builder.when_first_row();
+        for i in 0..DIGEST {
+            first.assert_zero(at(&local, ACC, i));
+        }
+    }
+}
+
+/// One exit, as the witness needs it.
+pub struct Exit {
+    pub index: u32,
+    pub account: Account,
+    pub siblings: Vec<Digest>,
+}
+
+impl Exit {
+    pub fn read(tree: &StateTree, index: u32) -> Self {
+        Self {
+            index,
+            account: tree.account(index),
+            siblings: tree.path(index),
+        }
+    }
+
+    /// The elements the record commits to: the index, the balance and the
+    /// owner. What L1 reads from the payout output, plus the id.
+    pub fn record_elements(&self) -> Vec<F> {
+        let leaf = self.account.to_elements();
+        let mut out = vec![F::from_u32(self.index)];
+        out.extend_from_slice(&leaf[..2]);
+        out.extend_from_slice(&leaf[PKH_START..]);
+        out
+    }
+}
+
+/// The digest L1 computes from the exit list it was handed.
+///
+/// Written against the records rather than against the trace, so a test
+/// comparing the two compares two implementations.
+pub fn exit_digest(exits: &[Exit]) -> Digest {
+    let h = Hasher::new();
+    let mut acc = [F::ZERO; DIGEST_ELEMS];
+    for exit in exits {
+        acc = h.compress(acc, h.hash_tree(&exit.record_elements()));
+    }
+    acc
+}
+
+/// Build the trace for a batch, and return the digest over its records.
+///
+/// # Panics
+///
+/// If a path is not [`PATH_LEVELS`] deep.
+pub fn generate_trace(exits: &[Exit]) -> (RowMajorMatrix<F>, Digest) {
+    assert!(!exits.is_empty(), "no exits to prove");
+    assert!(
+        exits.iter().all(|e| e.siblings.len() == PATH_LEVELS),
+        "a path is not {PATH_LEVELS} deep"
+    );
+
+    let height = (exits.len() * ROWS_PER_EXIT).next_power_of_two();
+    let mut values = vec![F::ZERO; height * WIDTH_COLS];
+    let mut acc = [F::ZERO; DIGEST_ELEMS];
+
+    for (n, exit) in exits.iter().enumerate() {
+        let base = n * ROWS_PER_EXIT;
+        let leaf = exit.account.to_elements();
+        let record = exit.record_elements();
+        let mut cur = [F::ZERO; DIGEST_ELEMS];
+        let mut written_record = [F::ZERO; DIGEST_ELEMS];
+        let mut remaining = exit.index as u64;
+
+        for within in 0..ROWS_PER_EXIT {
+            let row = base + within;
+            let start = row * WIDTH_COLS;
+            {
+                let cells = &mut values[start..start + WIDTH_COLS];
+                cells[CUR..CUR + DIGEST].copy_from_slice(&cur);
+                cells[RECORD..RECORD + DIGEST].copy_from_slice(&written_record);
+                cells[ACC..ACC + DIGEST].copy_from_slice(&acc);
+                if within >= RECORD_ROW {
+                    cells[IDX] = F::from_u64(remaining);
+                }
+            }
+
+            let mut state = [F::ZERO; WIDTH];
+            match within {
+                LEAF_FIRST_ROW => state.copy_from_slice(&leaf[..WIDTH]),
+                RECORD_ROW => state[..record.len()].copy_from_slice(&record),
+                LEAF_SECOND_ROW => {
+                    state[..DIGEST].copy_from_slice(&cur);
+                    state[DIGEST..DIGEST + LEAF_ELEMS - WIDTH]
+                        .copy_from_slice(&leaf[WIDTH..]);
+                }
+                ACC_ROW => {
+                    state[..DIGEST].copy_from_slice(&acc);
+                    state[DIGEST..].copy_from_slice(&written_record);
+                }
+                _ => {
+                    let level = within - FIRST_PATH_ROW;
+                    let bit = (exit.index as u64 >> level) & 1;
+                    let sibling = exit.siblings[level];
+                    values[start + BIT] = F::from_u64(bit);
+                    let (left, right) = if bit == 0 { (cur, sibling) } else { (sibling, cur) };
+                    state[..DIGEST].copy_from_slice(&left);
+                    state[DIGEST..].copy_from_slice(&right);
+                }
+            }
+
+            let cells = &mut values[start..start + WIDTH_COLS];
+            let produced = perm::fill(cells, PERM, state);
+            match within {
+                RECORD_ROW => written_record = produced,
+                ACC_ROW => acc = produced,
+                LAST_PATH_ROW => {}
+                _ => cur = produced,
+            }
+            if (FIRST_PATH_ROW..LAST_PATH_ROW).contains(&within) {
+                remaining >>= 1;
+            } else if within == LAST_PATH_ROW {
+                remaining >>= 1;
+            }
+        }
+    }
+
+    // The padding rows past the last exit carry the batch digest forward and
+    // run an honest permutation of zeros, which every marker there ignores.
+    for row in exits.len() * ROWS_PER_EXIT..height {
+        let start = row * WIDTH_COLS;
+        let cells = &mut values[start..start + WIDTH_COLS];
+        cells[ACC..ACC + DIGEST].copy_from_slice(&acc);
+        perm::fill(cells, PERM, [F::ZERO; WIDTH]);
+    }
+
+    (RowMajorMatrix::new(values, WIDTH_COLS), acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exit_is_thirty_four_rows() {
+        assert_eq!(ROWS_PER_EXIT, 34);
+        assert_eq!(LAST_PATH_ROW, 32);
+        assert_eq!(ACC_ROW, 33);
+        assert_eq!(PKH_LIMBS, 9);
+        assert_eq!(PKH_IN_FIRST, 5);
+    }
+
+    /// The point of the preprocessed trace: a batch no longer has to be a power
+    /// of two, so it can be chosen to fill one.
+    #[test]
+    fn a_batch_can_fill_the_trace() {
+        assert_eq!(ExitAir::batch_filling(1 << 16), 1_927);
+        assert_eq!(ExitAir::new(1_927).height(), 1 << 16);
+    }
+}

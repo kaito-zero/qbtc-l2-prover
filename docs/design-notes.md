@@ -749,3 +749,79 @@ to somewhere near 112 bytes an exit.
 
 The record row stays one row: `index`, two balance limbs and nine public-key-hash
 limbs are twelve elements, which is two chunks and so one compression.
+
+## 16. The exit circuit rebuilt: leaf hashing and a preprocessed trace
+
+Both changes section 15 argued for are in. The circuit now hashes the leaf
+itself and commits `hash(index, balance, owner)`, and its row markers come from
+a preprocessed trace rather than periodic columns.
+
+Thirty-four rows an exit:
+
+```
+  0  leaf, first compression
+  1  the exit record: index, balance and owner
+  2  leaf, second compression
+  3  path, level 0
+ ...
+ 32  path, level 29
+ 33  fold the record into the batch digest
+```
+
+The record sits *between* the leaf's two compressions, which is not an
+arbitrary place. Everything it has to agree with is then one row away: its
+balance and the first five limbs of its owner are in the leaf's first block, the
+row before it, and the last four limbs are in the leaf's last block, the row
+after. Anywhere else those thirteen elements would need carrying in columns of
+their own.
+
+### Filling the trace is worth more than the batch size
+
+The second prize from the preprocessed trace turned out to be the bigger one.
+With periodic markers a batch had to be a power of two, because the trace height
+is; now only the height does. Two rows of the sweep
+(`results/exit-batching.tsv`), both in a 65,536-row trace:
+
+| Exits | Work rows | Waste | Prove | Proof | L1 bytes an exit | Exits a block |
+|---|---|---|---|---|---|---|
+| 1,024 | 34,816 | 47% | 21.4 s | 147.4 KB | 192 | 23,028 |
+| 1,927 | 65,518 | 0% | 21.3 s | 147.3 KB | **123** | **35,939** |
+
+Same proof, same proving time, 88% more exits. The same thing happens at every
+size: 60 exits fill a 2,048-row trace where 32 leave it half empty, for the same
+97 KB.
+
+"L1 bytes an exit" is the proof share plus the 45 bytes L1 is handed anyway, 41
+for the payout output and 4 for the account id, and "exits a block" divides
+Jack's 4.43 MB of usable block space by it.
+
+### Against the circuit it replaces
+
+| | old | new |
+|---|---|---|
+| rows an exit | 32 | 34 |
+| row markers | periodic | preprocessed |
+| leaf | witness | hashed in-circuit |
+| L1 also needs | counter, auth root (40 bytes) | nothing |
+| best batch | 1,024 (a power of two) | 1,927 (fills 2^16) |
+| L1 bytes an exit | 203 | 123 |
+| exits a block | ~21,800 | **35,939** |
+
+65% more exits a block, and it beats the 25,600 the arithmetic in section 15
+predicted, because that assumed a power-of-two batch.
+
+### The single-exit case got slightly worse
+
+One exit is 58.8 KB against the old 51.1 KB: thirty-four rows of work now sit in
+a sixty-four row trace, and the preprocessed trace adds openings to every query.
+That matters, because Jack's live censorship-forcing path posts exactly one
+exit. A 15% regression there against 65% at exodus scale is the right trade, but
+it is a trade and not a free lunch.
+
+### What the padding rows do
+
+Every marker is zero past the last exit, so nothing but the permutation is asked
+of a padding row: the prover fills one with an honest permutation of zeros and
+the batch digest carries through untouched. A test proves three exits in a
+128-row trace, with 26 rows of padding, and checks the digest still matches what
+L1 would compute.
