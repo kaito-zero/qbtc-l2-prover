@@ -215,13 +215,38 @@ pub enum Invalid {
 
 /// Where fees go.
 ///
-/// **Assumption, not specified by the protocol yet.** The fee is credited to a
-/// fixed account so that the batch conserves value exactly; burning it would
-/// also conserve, but then the sequencer has no incentive and the supply drifts
-/// from L1's. Flagged for Jack.
+/// Jack settled this: the fee is not credited per transfer but accumulated
+/// across a batch and credited once, so that a batch conserves value exactly
+/// without paying for a third account update every transfer. So
+/// [`apply_transfer`] returns the fee it took rather than moving it, and
+/// [`apply_batch`] adds them up. The circuit publishes that total, and
+/// crediting this account from it is a protocol step outside the batch, not
+/// yet written on either side.
 pub const FEE_ACCOUNT: u32 = 0;
 
-/// Apply a transfer, or say why it cannot be applied.
+/// Apply a batch and return the fees it accrued, which is what the circuit
+/// publishes.
+///
+/// Stops at the first transfer that cannot be applied, leaving the tree where
+/// that transfer found it: a batch is built from transfers already known to
+/// apply, so this is a caller's error rather than a state to recover from.
+pub fn apply_batch(
+    h: &Hasher,
+    tree: &mut StateTree,
+    txs: &[Transfer],
+    key_tree_depth: u32,
+) -> Result<u64, Invalid> {
+    let mut fees = 0u64;
+    for tx in txs {
+        fees = fees
+            .checked_add(apply_transfer(h, tree, tx, key_tree_depth)?)
+            .ok_or(Invalid::BalanceOverflow)?;
+    }
+    Ok(fees)
+}
+
+/// Apply a transfer and return the fee it took, or say why it cannot be
+/// applied.
 ///
 /// `key_tree_depth` bounds how many times an account may ever sign.
 pub fn apply_transfer(
@@ -229,7 +254,7 @@ pub fn apply_transfer(
     tree: &mut StateTree,
     tx: &Transfer,
     key_tree_depth: u32,
-) -> Result<(), Invalid> {
+) -> Result<u64, Invalid> {
     if (tx.sender_id as u64) >= tree.capacity() || (tx.recipient_id as u64) >= tree.capacity() {
         return Err(Invalid::IdOutOfRange);
     }
@@ -250,9 +275,7 @@ pub fn apply_transfer(
     }
 
     let mut recipient = tree.account(tx.recipient_id);
-    let mut fee_account = tree.account(FEE_ACCOUNT);
-
-    if recipient.balance + tx.amount > MAX_MONEY || fee_account.balance + tx.fee > MAX_MONEY {
+    if recipient.balance + tx.amount > MAX_MONEY {
         return Err(Invalid::BalanceOverflow);
     }
 
@@ -262,12 +285,7 @@ pub fn apply_transfer(
 
     tree.set(h, tx.sender_id, sender);
     tree.set(h, tx.recipient_id, recipient);
-    if tx.fee > 0 && tx.recipient_id != FEE_ACCOUNT && tx.sender_id != FEE_ACCOUNT {
-        fee_account = tree.account(FEE_ACCOUNT);
-        fee_account.balance += tx.fee;
-        tree.set(h, FEE_ACCOUNT, fee_account);
-    }
-    Ok(())
+    Ok(tx.fee)
 }
 
 #[cfg(test)]
@@ -347,26 +365,60 @@ mod tests {
         let mut tree = funded(&h, 8);
         let before = tree.root();
         let tx = Transfer { sender_id: 1, recipient_id: 2, amount: 1000, fee: 7, nonce: 0 };
-        apply_transfer(&h, &mut tree, &tx, 20).unwrap();
+        let fee = apply_transfer(&h, &mut tree, &tx, 20).unwrap();
 
         assert_eq!(tree.account(1).balance, 1_000_000 - 1007);
         assert_eq!(tree.account(2).balance, 1000);
-        assert_eq!(tree.account(FEE_ACCOUNT).balance, 7);
+        assert_eq!(fee, 7, "the fee is handed back, not moved");
+        assert_eq!(
+            tree.account(FEE_ACCOUNT).balance,
+            0,
+            "a transfer must not touch the fee account; a batch credits it once"
+        );
         assert_eq!(tree.account(1).leaf_counter, 1);
         assert_ne!(tree.root(), before);
     }
 
+    /// A batch moves value and sets aside the fees, and the two together are
+    /// what conserves. The circuit publishes the same total, so L1 can check
+    /// that the balances fell by exactly what the batch claims to have taken.
     #[test]
-    fn value_is_conserved_across_a_batch() {
+    fn a_batch_conserves_value_once_the_fees_are_counted() {
         let h = Hasher::new();
         let mut tree = funded(&h, 8);
         let total = |t: &StateTree| -> u64 { (0..8).map(|i| t.account(i).balance).sum() };
         let before = total(&tree);
-        for nonce in 0..5 {
-            let tx = Transfer { sender_id: 1, recipient_id: 3, amount: 100, fee: 3, nonce };
-            apply_transfer(&h, &mut tree, &tx, 20).unwrap();
-        }
-        assert_eq!(total(&tree), before, "a batch must not create or destroy value");
+        let txs: Vec<_> = (0..5)
+            .map(|nonce| Transfer {
+                sender_id: 1,
+                recipient_id: 3,
+                amount: 100,
+                fee: 3,
+                nonce,
+            })
+            .collect();
+        let fees = apply_batch(&h, &mut tree, &txs, 20).unwrap();
+        assert_eq!(fees, 15);
+        assert_eq!(
+            total(&tree) + fees,
+            before,
+            "a batch must not create or destroy value"
+        );
+    }
+
+    /// And a batch stops where a transfer fails, rather than reporting fees
+    /// for work it did not do.
+    #[test]
+    fn a_batch_stops_at_a_transfer_that_cannot_apply() {
+        let h = Hasher::new();
+        let mut tree = funded(&h, 8);
+        let good = Transfer { sender_id: 1, recipient_id: 3, amount: 100, fee: 3, nonce: 0 };
+        let bad = Transfer { sender_id: 1, recipient_id: 3, amount: 100, fee: 3, nonce: 9 };
+        assert_eq!(
+            apply_batch(&h, &mut tree, &[good, bad], 20),
+            Err(Invalid::NonceMismatch)
+        );
+        assert_eq!(tree.account(3).balance, 100, "the good one stands");
     }
 
     #[test]

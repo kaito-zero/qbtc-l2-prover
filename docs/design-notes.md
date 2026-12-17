@@ -873,7 +873,7 @@ transfers. The circuit says that ceiling is unreachable without recursion
 | 32 | 32,768 | 5 | 9.8 s | 4,628 | 951 | 0.61 |
 | 99 | 65,536 | 5 | 20.7 s | 1,596 | 2,724 | 0.42 |
 | 198 | 131,072 | 2 | 7.1 s | 1,488 | 2,917 | 0.07 |
-| 396 | 262,144 | 1 | 18.4 s | 1,317 | **3,289** | 0.09 |
+| 396 | 262,144 | 1 | 16.5 s | 1,298 | **3,336** | 0.08 |
 
 The query count rises as the blowup falls, so that every row is at a
 comparable soundness level: 20 queries at blowup 5, 50 at 2, 100 at 1. Proving
@@ -991,3 +991,47 @@ carried columns are paid on all 661 rows, and that is where the cost sits:
 
 About three per cent of throughput for a rule the state implementation already
 enforces, which makes the two agree on what a valid transition is.
+
+## 20. The fees
+
+The sender pays the amount and the fee, the recipient receives the amount, and
+the fee is the difference. Until it was counted the circuit let it vanish: a
+batch moved less value into accounts than it took out and said nothing about
+the gap, so it did not conserve value and L1 had no way to know what the
+sequencer was owed.
+
+Jack settled where fees go. Not a third account update per transfer, which
+would cost 64 rows each, but accumulated across the batch and credited once; or,
+as he put it, `total_fees` as a public output. The circuit takes the second
+branch, because it is the smaller change and leaves the protocol free to credit
+the total however it decides. The state model was changed to match:
+`apply_transfer` hands the fee back rather than moving it, and `apply_batch`
+adds them up. Crediting `FEE_ACCOUNT` from that total is a protocol step outside
+the batch, not yet written on either side.
+
+In the circuit: a batch-level accumulator that enters each transfer holding
+what the ones before it took and advances at the transfer's last row, and a
+per-transfer running total carried like the new balances so the bit-a-row range
+check can reach it. The two are tied on the sender's row by a two-limb addition
+with a carry, the carry sitting in the recipient's borrow column, which that
+row does not use. The last transfer's running total is what the batch publishes.
+
+There is no freedom in it anywhere, and the tests say where each kind of
+tampering is caught. A transfer cannot charge a fee other than the one it
+signed: the fee is in the digest and in what the sender pays, so the sender's
+arithmetic refuses it one row in. The accumulator chain is isolated by
+corrupting its columns directly. And a published total one unit off in either
+direction is refused at the end.
+
+Four columns, 51 more range bits in rows the circuit already had, two more
+public values. The 396-transfer proof is 513,937 bytes against 521,377, and
+throughput 3,336 a block against 3,289: inside the noise. Across all three
+additions since the circuit proved only the state transition, the headline
+moved from 3,358 to 3,336.
+
+## What is still missing
+
+The batch-end credit of the fee total to an account, if the protocol decides
+it lives on L2. Jack's escape hatch, whose exit circuit exists but whose
+account-id bitmap against double claims does not. And recursion, which section
+17 made the quantified case for.

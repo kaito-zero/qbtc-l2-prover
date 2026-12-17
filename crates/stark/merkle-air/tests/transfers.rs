@@ -15,7 +15,7 @@ use qbtc_l2_merkle_air::transfer::{
     ACTIVE, AUTH_ROOT, DIGITS_PER_ELEMENT, NONCE, PATH_LEVELS, ROWS_PER_TRANSFER,
     ROWS_PER_CHAIN, SENDER_BORROW, SENDER_NEW, SIGNATURE_BASE, SIGNATURE_ROWS,
     SLOTS_PER_ELEMENT, SPARE_ELEMENTS, STEPS, TOTAL, TransferAir, WIDTH_COLS, Witness,
-    MAX_MONEY, RANGE_BITS, generate_trace, prepare, tweak,
+    FEES, FEES_NEW, MAX_MONEY, SENDER_BASE, generate_trace, prepare, tweak,
 };
 use qbtc_l2_state::hash::Hasher;
 use qbtc_l2_state::keytree::Signer;
@@ -66,9 +66,14 @@ fn fixture() -> (Hasher, StateTree, Vec<Witness>, [F; 8], [F; 8]) {
     (h, tree, vec![witness], old_root, new_root)
 }
 
-fn public(old_root: [F; 8], new_root: [F; 8]) -> Vec<F> {
+/// The public values a batch of these witnesses carries: the two roots, then
+/// the fees the batch took.
+fn public_for(old_root: [F; 8], new_root: [F; 8], batch: &[Witness]) -> Vec<F> {
+    let fees: u64 = batch.iter().map(|w| w.tx.fee).sum();
     let mut out = old_root.to_vec();
     out.extend_from_slice(&new_root);
+    out.push(F::from_u64(fees & ((1 << 30) - 1)));
+    out.push(F::from_u64(fees >> 30));
     out
 }
 
@@ -85,7 +90,7 @@ fn the_transfer_moves_the_tree_from_one_root_to_the_other() {
 
     let trace = generate_trace(&batch);
     assert_eq!(trace.height(), ROWS_PER_TRANSFER.next_power_of_two());
-    check_constraints(&TransferAir::new(batch.len()), &trace, &public(old_root, new_root));
+    check_constraints(&TransferAir::new(batch.len()), &trace, &public_for(old_root, new_root, &batch));
 }
 
 #[test]
@@ -98,17 +103,16 @@ fn a_proof_verifies() {
     let (prover_data, vk) = setup_preprocessed(&cfg, &air, degree_bits)
         .expect("preprocessing failed")
         .expect("the AIR has preprocessed columns");
-    let pv = public(old_root, new_root);
+    let pv = public_for(old_root, new_root, &batch);
     let proof = prove_with_preprocessed(&cfg, &air, trace, &pv, Some(&prover_data))
         .expect("proving failed");
     verify_with_preprocessed(&cfg, &air, &proof, &pv, Some(&vk))
         .expect("an honest proof did not verify");
 }
 
-/// Several transfers in a row, so the middle root and the carried fields have
-/// to be let go of at each boundary.
-#[test]
-fn a_batch_of_four_verifies() {
+/// Four transfers between eight accounts, each charging a different fee so
+/// that the running total has something to get wrong.
+fn batch_fixture() -> (Hasher, StateTree, Vec<Witness>, [F; 8], [F; 8]) {
     let h = Hasher::new();
     let mut tree = StateTree::new(&h, PATH_LEVELS as u32);
     let signers: Vec<Signer> = (0..4u32).map(|n| signer(n, 1)).collect();
@@ -128,15 +132,23 @@ fn a_batch_of_four_verifies() {
             sender_id: n * 1_000 + 3,
             recipient_id: (n + 4) * 1_000 + 3,
             amount: 100 + n as u64,
-            fee: 1,
+            fee: 1 + n as u64,
             nonce: 0,
         };
         batch.push(prepare(&mut tree, &h, &signers[n as usize], &tx));
     }
     let new_root = tree.root();
+    (h, tree, batch, old_root, new_root)
+}
+
+/// Several transfers in a row, so the middle root and the carried fields have
+/// to be let go of at each boundary.
+#[test]
+fn a_batch_of_four_verifies() {
+    let (_, _, batch, old_root, new_root) = batch_fixture();
     let trace = generate_trace(&batch);
     assert_eq!(trace.height(), (4 * ROWS_PER_TRANSFER).next_power_of_two());
-    check_constraints(&TransferAir::new(batch.len()), &trace, &public(old_root, new_root));
+    check_constraints(&TransferAir::new(batch.len()), &trace, &public_for(old_root, new_root, &batch));
 }
 
 /// Corrupt a cell and require a constraint to catch it.
@@ -145,7 +157,7 @@ fn assert_rejected(what: &str, column: usize, row: usize) {
     let mut trace = generate_trace(&batch);
     trace.values[row * WIDTH_COLS + column] += F::ONE;
     let air = TransferAir::new(batch.len());
-    let pv = public(old_root, new_root);
+    let pv = public_for(old_root, new_root, &batch);
     let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &pv));
     assert!(result.is_err(), "{what}: the corrupted trace satisfied every constraint");
 }
@@ -201,7 +213,7 @@ fn minting_on_the_way_across_is_refused() {
     let batch = vec![forged];
     let trace = generate_trace(&batch);
     let air = TransferAir::new(batch.len());
-    let pv = public(old_root, new_root);
+    let pv = public_for(old_root, new_root, &batch);
     let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &pv));
     assert!(result.is_err(), "the recipient was paid more than the sender gave up");
 }
@@ -224,7 +236,7 @@ fn forgery_refused(what: &str, alter: impl FnOnce(&mut Witness)) -> String {
     alter(&mut batch[0]);
     let trace = generate_trace(&batch);
     let air = TransferAir::new(batch.len());
-    let pv = public(old_root, new_root);
+    let pv = public_for(old_root, new_root, &batch);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &pv));
@@ -452,8 +464,9 @@ fn paying_a_recipient_to_exactly_the_supply_is_allowed() {
     let witness = prepare(&mut tree, &h, &sk, &tx);
     assert_eq!(witness.recipient_after.balance, MAX_MONEY);
     let new_root = tree.root();
-    let trace = generate_trace(&[witness]);
-    check_constraints(&TransferAir::new(1), &trace, &public(old_root, new_root));
+    let batch = [witness];
+    let trace = generate_trace(&batch);
+    check_constraints(&TransferAir::new(1), &trace, &public_for(old_root, new_root, &batch));
 }
 
 /// One unit past it, and the circuit has to refuse.
@@ -492,9 +505,10 @@ fn paying_a_recipient_past_the_supply_is_refused() {
     w.signature_public_key = signed.public_key;
     let new_root = climb(&h, RECIPIENT, w.recipient_after.hash(&h), &w.recipient_siblings);
 
-    let trace = generate_trace(&[w]);
+    let batch = [w];
+    let trace = generate_trace(&batch);
     let air = TransferAir::new(1);
-    let pv = public(old_root, new_root);
+    let pv = public_for(old_root, new_root, &batch);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &pv));
@@ -509,7 +523,11 @@ fn paying_a_recipient_past_the_supply_is_refused() {
     // value, so it is the high limb that has to catch this, on the row where
     // its bits are all in. If this ever reports another row, the bound is
     // being enforced by accident.
-    let checked = 1 + RANGE_BITS - 1;
+    // Where the supply's high limb has all its bits in. The range slots run
+    // in order from the sender's first row: three derived values at thirty
+    // bits, the recipient's high limb at twenty-one, then both limbs of what
+    // is left of the supply.
+    let checked = SENDER_BASE + (3 * 30 + 21 + 30 + 21) - 1;
     assert!(
         reason.contains(&format!("row {checked}")),
         "expected the supply's high limb at row {checked} to catch it, got: {reason}"
@@ -530,4 +548,110 @@ fn climb(h: &Hasher, id: u32, leaf: [F; 8], siblings: &[[F; 8]]) -> [F; 8] {
         index >>= 1;
     }
     digest
+}
+
+// --- the fees ---------------------------------------------------------------
+
+/// The fee is the difference between what the sender pays and what the
+/// recipient receives, and the batch has to publish it.
+///
+/// Until it was counted the circuit let it vanish: a batch moved less value
+/// out of the accounts than it took from them and said nothing about the
+/// difference, so L1 had no way to know what the sequencer was owed or
+/// whether the supply still added up.
+#[test]
+fn a_batch_publishes_the_fees_it_took() {
+    let (_, _, batch, old_root, new_root) = batch_fixture();
+    let claimed: u64 = batch.iter().map(|w| w.tx.fee).sum();
+    assert!(claimed > 0, "the fixture has to charge something to test this");
+    let trace = generate_trace(&batch);
+    check_constraints(
+        &TransferAir::new(batch.len()),
+        &trace,
+        &public_for(old_root, new_root, &batch),
+    );
+}
+
+/// Claiming fewer fees than the transfers took.
+///
+/// The sequencer's incentive runs the other way from every other rule here:
+/// over-reporting takes money it was not given, under-reporting hides it. Both
+/// are a mismatch between the running total and what the batch publishes.
+#[test]
+fn under_reporting_the_fees_is_refused() {
+    assert_fees_refused(|f| f - 1);
+}
+
+/// And claiming more.
+#[test]
+fn over_reporting_the_fees_is_refused() {
+    assert_fees_refused(|f| f + 1);
+}
+
+/// A transfer that charges a fee other than the one it signed.
+///
+/// There is no freedom here at all, and it is worth being clear why: the fee
+/// is in the transaction digest, so the signature covers it, and it is in what
+/// the sender pays, so the balance arithmetic covers it too. The row that
+/// catches this is the sender's arithmetic, one row into the transfer, long
+/// before the published total is compared.
+#[test]
+fn a_transfer_cannot_charge_a_fee_it_did_not_sign() {
+    let (_, _, mut batch, old_root, new_root) = batch_fixture();
+    let total: u64 = batch.iter().map(|w| w.tx.fee).sum();
+    batch[0].tx.fee += 1;
+    batch[1].tx.fee -= 1;
+    assert_eq!(
+        batch.iter().map(|w| w.tx.fee).sum::<u64>(),
+        total,
+        "the published total is meant to stay right, so only the inside moves"
+    );
+    let trace = generate_trace(&batch);
+    let air = TransferAir::new(batch.len());
+    let pv = public_for(old_root, new_root, &batch);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &pv));
+    std::panic::set_hook(hook);
+    let payload = result.expect_err("a fee was moved between transfers unnoticed");
+    let reason = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_default();
+    let arith = SENDER_BASE;
+    assert!(
+        reason.contains(&format!("row {arith}")),
+        "expected the sender's arithmetic at row {arith} to catch it, got: {reason}"
+    );
+}
+
+/// The running total itself, tampered with in the trace.
+///
+/// This is the one that isolates the accumulator: the transfers are honest and
+/// the published total is honest, and the prover is trying to break the chain
+/// between them.
+#[test]
+fn a_tampered_fee_accumulator_is_refused() {
+    assert_rejected("the fees carried into a transfer", FEES, SENDER_BASE);
+    assert_rejected("the fees carried into a transfer", FEES + 1, SENDER_BASE);
+    assert_rejected("the running fee total", FEES_NEW, SENDER_BASE);
+    assert_rejected("the running fee total", FEES_NEW + 1, SENDER_BASE);
+}
+
+fn assert_fees_refused(claim: impl Fn(u64) -> u64) {
+    let (_, _, batch, old_root, new_root) = batch_fixture();
+    let trace = generate_trace(&batch);
+    let air = TransferAir::new(batch.len());
+    let honest: u64 = batch.iter().map(|w| w.tx.fee).sum();
+    let claimed = claim(honest);
+    let mut pv = old_root.to_vec();
+    pv.extend_from_slice(&new_root);
+    pv.push(F::from_u64(claimed & ((1 << 30) - 1)));
+    pv.push(F::from_u64(claimed >> 30));
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &pv));
+    std::panic::set_hook(hook);
+    assert!(result.is_err(), "the circuit accepted a fee total of {claimed}, not {honest}");
 }

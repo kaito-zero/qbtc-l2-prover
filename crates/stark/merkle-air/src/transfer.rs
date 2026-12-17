@@ -161,6 +161,13 @@ pub const MID_ROOT: usize = TOTAL + LIMBS;
 pub const SENDER_NEW: usize = MID_ROOT + DIGEST;
 pub const RECIPIENT_NEW: usize = SENDER_NEW + LIMBS;
 
+/// The fees this transfer and every one before it took, in two limbs.
+///
+/// Carried, so the bit-a-row range check can reach it the way it reaches the
+/// new balances. The batch-level column it advances from is [`FEES`], which
+/// holds what the transfers before this one took.
+pub const FEES_NEW: usize = ROOM + LIMBS;
+
 /// How much of the supply the recipient's new balance leaves unused:
 /// `MAX_MONEY - recipient_new`, in the same two limbs. Range-checking this
 /// rather than comparing directly is what makes the bound exact, since a
@@ -172,14 +179,21 @@ pub const ROOM: usize = RECIPIENT_NEW + LIMBS;
 ///
 /// The only column the authorisation adds. Everything else it needs lives in
 /// columns the update rows use and the signature rows do not.
-pub const AUTH_ROOT: usize = ROOM + LIMBS;
+pub const AUTH_ROOT: usize = FEES_NEW + LIMBS;
 
 /// Where the carried block ends.
 pub const CARRIED_END: usize = AUTH_ROOT + DIGEST;
 
 /// One bit of a range-checked value, and those bits accumulated.
 pub const RBIT: usize = CARRIED_END;
-pub const RACC: usize = RBIT + 1;
+
+/// The fees the transfers before this one took, in two limbs.
+///
+/// Batch-level, like [`ROOT`]: held across a transfer and advanced at its last
+/// row, so that it enters each transfer holding everything earlier. The last
+/// transfer's [`FEES_NEW`] is what the batch publishes.
+pub const FEES: usize = RBIT + 1;
+pub const RACC: usize = FEES + LIMBS;
 
 /// The state root this transfer starts from.
 ///
@@ -280,7 +294,7 @@ pub const MAX_MONEY_HI: u64 = MAX_MONEY >> LIMB_BITS;
 /// takes.
 pub const HIGH_BITS: usize = 21;
 
-const RANGED: [(usize, usize); 6] = [
+const RANGED: [(usize, usize); 8] = [
     (TOTAL, LIMB_BITS as usize),
     (SENDER_NEW, LIMB_BITS as usize),
     (RECIPIENT_NEW, LIMB_BITS as usize),
@@ -291,6 +305,11 @@ const RANGED: [(usize, usize); 6] = [
     (RECIPIENT_NEW + 1, HIGH_BITS),
     (ROOM, LIMB_BITS as usize),
     (ROOM + 1, HIGH_BITS),
+    // The running fee total. Bounded so that the carry between its limbs
+    // cannot be chosen: without this a prover could move 2^30 between them
+    // and publish a total the batch never took.
+    (FEES_NEW, LIMB_BITS as usize),
+    (FEES_NEW + 1, HIGH_BITS),
 ];
 
 /// Where each range-checked value's bits start, and how many bits in all.
@@ -580,9 +599,10 @@ impl BaseAir<F> for TransferAir {
         Some(RowMajorMatrix::new(values, PREPROCESSED_COLS))
     }
 
-    /// The old state root, then the new one.
+    /// The old state root, the new one, then the fees the batch took, in two
+    /// limbs.
     fn num_public_values(&self) -> usize {
-        2 * DIGEST
+        2 * DIGEST + LIMBS
     }
 
     fn max_constraint_degree(&self) -> Option<usize> {
@@ -599,7 +619,8 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
 
         let mark = Marks::<AB::Expr>::read(&pre.iter().map(|&v| v.into()).collect::<Vec<_>>());
         let public: Vec<AB::Expr> = builder.public_values().iter().map(|&v| v.into()).collect();
-        let (old_root, new_root) = public.split_at(DIGEST);
+        let (old_root, rest) = public.split_at(DIGEST);
+        let (new_root, total_fees) = rest.split_at(DIGEST);
 
         let at = |row: &[AB::Var], col: usize, i: usize| -> AB::Expr { row[col + i].into() };
         let out = |row: &[AB::Var], i: usize| -> AB::Expr { row[output() + i].into() };
@@ -927,6 +948,44 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
             );
         }
 
+        // --- the fees -------------------------------------------------------------
+        //
+        // The sender pays the amount and the fee, and the recipient receives
+        // the amount: the fee is the difference, and until it was counted the
+        // circuit let it vanish, so a batch did not conserve value.
+        //
+        // It is not credited to an account here. Jack settled that a batch
+        // accumulates its fees and credits them once rather than paying for a
+        // third account update every transfer, so what the circuit owes is the
+        // total, published, for L1 to check against the fees the posted
+        // transactions add up to.
+        //
+        // Two limbs with a carry, like every other balance-sized sum. The
+        // carry sits in the recipient's borrow column, which the sender's row
+        // does not use.
+        {
+            let gate = mark.sender_arith.clone();
+            let carry: AB::Expr = local[RECIPIENT_BORROW].into();
+            builder.assert_zero(gate.clone() * carry.clone() * (AB::Expr::ONE - carry.clone()));
+            builder.assert_zero(
+                gate.clone()
+                    * (at(&local, FEES_NEW, 0)
+                        - at(&local, FEES, 0)
+                        - at(&local, FEE, 0)
+                        + carry.clone() * scale.clone()),
+            );
+            builder.assert_zero(
+                gate * (at(&local, FEES_NEW, 1) - at(&local, FEES, 1) - at(&local, FEE, 1) - carry),
+            );
+        }
+
+        // What the batch publishes is the running total at its end.
+        for i in 0..LIMBS {
+            builder.assert_zero(
+                mark.final_root.clone() * (at(&local, FEES_NEW, i) - total_fees[i].clone()),
+            );
+        }
+
         // --- the supply ----------------------------------------------------------
         //
         // The recipient's balance is the only one a transfer can grow, so it is
@@ -1107,6 +1166,18 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
                 * (at(&local, IDX, 0) - bit.clone() - at(&next, IDX, 0) - at(&next, IDX, 0)),
         );
 
+        // The fee total enters each transfer holding what the ones before it
+        // took, and advances at the boundary.
+        for i in 0..LIMBS {
+            t.assert_zero(
+                (AB::Expr::ONE - mark.transfer_last.clone())
+                    * (at(&next, FEES, i) - at(&local, FEES, i)),
+            );
+            t.assert_zero(
+                mark.transfer_last.clone() * (at(&next, FEES, i) - at(&local, FEES_NEW, i)),
+            );
+        }
+
         // Everything about the transfer holds for the length of it.
         let within_transfer = AB::Expr::ONE - mark.transfer_last.clone();
         for col in TXD..CARRIED_END {
@@ -1125,6 +1196,9 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
 
         let mut first = builder.when_first_row();
         first.assert_zero(at(&local, RACC, 0));
+        for i in 0..LIMBS {
+            first.assert_zero(at(&local, FEES, i));
+        }
         for i in 0..DIGEST {
             first.assert_zero(at(&local, ROOT, i) - old_root[i].clone());
         }
@@ -1252,6 +1326,8 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
     let mut csdig = F::ZERO;
     let mut side_value = [[F::ZERO; DIGEST_ELEMS]; 2];
     let mut racc = F::ZERO;
+    // The fees the transfers before the current one took.
+    let mut fees = 0u64;
     // The root each transfer starts from: the first one's, then whatever the
     // transfer before it reached.
     let mut root = batch[0].old_root;
@@ -1295,6 +1371,9 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
             } else {
                 -F::from_u64(high.unsigned_abs())
             };
+            for i in 0..LIMBS {
+                carried[FEES_NEW + i] = F::from_u64(limb(fees + w.tx.fee, i));
+            }
             carried[NONCE] = F::from_u32(w.tx.nonce);
             carried[MID_ROOT..MID_ROOT + DIGEST].copy_from_slice(&w.mid_root);
             carried[AUTH_ROOT..AUTH_ROOT + DIGEST]
@@ -1305,6 +1384,9 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
             let cells = &mut values[start..start + WIDTH_COLS];
             cells[..carried.len()].copy_from_slice(&carried);
             cells[RACC] = racc;
+            for i in 0..LIMBS {
+                cells[FEES + i] = F::from_u64(limb(fees, i));
+            }
             cells[ROOT..ROOT + DIGEST].copy_from_slice(&root);
             cells[OLD..OLD + DIGEST].copy_from_slice(&side_value[0]);
             cells[NEW..NEW + DIGEST].copy_from_slice(&side_value[1]);
@@ -1371,6 +1453,13 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
                     // exactly when the low limbs do not subtract cleanly.
                     let borrow = u64::from(limb(before, 0) != limb(after, 0) + limb(delta, 0));
                     values[start + col] = F::from_u64(borrow);
+                    if sender {
+                        // The carry adding this transfer's fee to the running
+                        // total, in the recipient's borrow column, which this
+                        // row does not use.
+                        let over = limb(fees, 0) + limb(w.tx.fee, 0) >= 1 << LIMB_BITS;
+                        values[start + RECIPIENT_BORROW] = F::from_bool(over);
+                    }
                     if !sender {
                         // The borrow for `MAX_MONEY - recipient_new`, in the
                         // sender's borrow column, which this row does not use.
@@ -1524,6 +1613,10 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
             root = produced;
         }
 
+        if (row + 1) % ROWS_PER_TRANSFER == 0 && transfer < batch.len() {
+            fees += batch[transfer].tx.fee;
+        }
+
         racc = if weight == F::ZERO {
             racc
         } else {
@@ -1597,8 +1690,9 @@ mod tests {
     #[test]
     fn the_range_bits_fit() {
         // Three derived values at thirty bits, the recipient's high limb at
-        // twenty-one, and both limbs of what is left of the supply.
-        assert_eq!(RANGE_BITS, 3 * 30 + 21 + 30 + 21);
+        // twenty-one, both limbs of what is left of the supply, and both of
+        // the running fee total.
+        assert_eq!(RANGE_BITS, 3 * 30 + 21 + 30 + 21 + 30 + 21);
         assert!(SENDER_BASE + RANGE_BITS <= ROWS_PER_TRANSFER);
     }
 

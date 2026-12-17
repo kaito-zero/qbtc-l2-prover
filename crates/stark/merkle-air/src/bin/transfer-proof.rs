@@ -89,8 +89,13 @@ fn main() {
     let new_root = tree.root();
 
     let trace = generate_trace(&batch);
+    // The two roots, then the fees the batch took, which is what L1 checks
+    // against the fees the posted transactions add up to.
+    let fees: u64 = batch.iter().map(|w| w.tx.fee).sum();
     let mut public = old_root.to_vec();
     public.extend_from_slice(&new_root);
+    public.push(F::from_u64(fees & ((1 << 30) - 1)));
+    public.push(F::from_u64(fees >> 30));
 
     let air = TransferAir::new(transfers);
     let cfg = config(Fri {

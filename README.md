@@ -306,10 +306,17 @@ valid transition is. Stated as a subtraction with both limbs range-checked,
 because a balance is wider than the field; the low limb alone would miss it,
 since paying one unit over wraps that limb to a legal value.
 
-Constraining all that cost ten columns out of 378 and no rows at all: those
-512 signature rows and the 72 extra range bits fitted in the 661 the circuit
+And it publishes the fees the batch took. The sender pays amount plus fee and
+the recipient receives the amount, so without this the difference vanished and
+a batch did not conserve value. Jack settled that fees accumulate across a
+batch rather than costing a third account update per transfer; the circuit
+carries a running total and exposes it as two public values, and the state
+model was changed to match.
+
+Constraining all that cost fourteen columns out of 382 and no rows at all: the
+512 signature rows and the 123 extra range bits fitted in the 661 the circuit
 already spent (`results/authorisation-cost.txt`). The throughput below is
-within three per cent of what it was when the circuit proved neither.
+within one per cent of what it was when the circuit proved none of it.
 
 The measurement that matters is what bounds throughput
 (`results/transfer-batching.tsv`):
@@ -318,7 +325,7 @@ The measurement that matters is what bounds throughput
 |---|---|---|---|---|
 | 32 | 32,768 | 5 | 4,628 | 951 |
 | 99 | 65,536 | 5 | 1,596 | 2,724 |
-| 396 | 262,144 | 1 | 1,317 | 3,289 |
+| 396 | 262,144 | 1 | 1,298 | 3,336 |
 
 The data model put a 4.5 MB block at 49,443 transfers. The circuit says that is
 unreachable without recursion: the per-transfer cost falls with the logarithm of

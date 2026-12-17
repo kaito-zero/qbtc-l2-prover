@@ -61,3 +61,38 @@ So the bound costs about three per cent of throughput. The extra 72 range bits
 take 72 more rows of the RBIT and RACC columns, which the 661 already had
 spare, so no row was added -- but the two new carried columns are paid on all
 661 rows, and that is where the three per cent goes.
+
+---
+
+The fees, added after the above.
+
+The sender pays the amount and the fee and the recipient receives the amount,
+so the fee is the difference, and until it was counted the circuit let it
+vanish: a batch did not conserve value and said nothing about what it took.
+
+Jack settled where fees go: accumulated across a batch and credited once, not
+a third account update per transfer. The circuit takes the branch he offered
+alongside that, publishing the total as two more public values for L1 to
+check against the fees the posted transactions add up to. The state model was
+changed to match: apply_transfer hands the fee back instead of moving it, and
+apply_batch adds them up.
+
+Two limbs with a carry on the sender's row, a batch-level accumulator that
+advances at each transfer's last row, and a per-transfer running total that
+the range check can reach. Four columns, 51 more range bits in rows the
+circuit already had, and no row added.
+
+                              before    after    change
+  main trace columns             378      382     +4
+  preprocessed columns            41       43     +2
+  range-checked bits             162      213     +51
+  public values                   16       18     +2
+
+  396 transfers, blowup 1, 100 queries
+    proof bytes                521377   513937    -1.4%
+    bytes a transfer             1317     1298
+    transfers a 4.43 MB block    3289     3336     +1.4%
+
+Within run-to-run noise either way. Across all three additions since the
+circuit proved only the state transition -- authorisation, the supply bound
+and the fees -- the headline went from 3,358 to 3,336 transfers a block.
