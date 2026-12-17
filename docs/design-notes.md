@@ -825,3 +825,80 @@ of a padding row: the prover fills one with an honest permutation of zeros and
 the batch digest carries through untouched. A test proves three exits in a
 128-row trace, with 26 rows of padding, and checks the digest still matches what
 L1 would compute.
+
+## 17. The transfer circuit, and what it says about v1 throughput
+
+`crates/stark/merkle-air`'s `transfer` module lays out a transfer as the 661
+rows section 12 counted:
+
+```
+    0        the transaction digest
+    1..64    the sender's account update
+   65..128   the recipient's
+  129..148   the sender's WOTS+ key tree path
+  149..660   the signature
+```
+
+### What it proves, and what it does not
+
+The state transition. The two accounts move from the public old root to the
+public new root, the sender's balance falls by the amount plus the fee, the
+recipient's rises by the amount, the sender's counter steps by one and equals
+the nonce the transaction claims, and the digest is the hash of the fields all
+of that used.
+
+The last two regions are laid out and run honest permutations, but **their
+constraints are not written yet, so the circuit does not prove the transfer was
+authorised**. A prover who knows the state can currently move anyone's balance.
+The row layout is final so that adding them is an append; the numbers below are
+therefore the right row count and the wrong constraint count.
+
+### Roots across a batch
+
+Two updates and three roots a transfer, and each transfer starts where the one
+before it finished. The public values bind only the two ends of the batch. In
+between, a carried root column advances once a transfer has finished with both
+accounts, and the root between a transfer's own two updates is carried
+separately, since nothing outside should depend on the sender being done first.
+This is what the first version got wrong: it compared every transfer's
+recipient path against the public new root, which is only true of the last one.
+
+### The proof, not the data, is what bounds v1
+
+Section 8 put L2 transfer data at 30 bytes and a 4.5 MB block at 49,443
+transfers. The circuit says that ceiling is unreachable without recursion
+(`results/transfer-batching.tsv`):
+
+| Transfers | Trace rows | Blowup | Prove | Bytes a transfer | Transfers a block | Core-seconds a transfer |
+|---|---|---|---|---|---|---|
+| 1 | 1,024 | 5 | 0.21 s | 95,298 | 46 | 0.42 |
+| 32 | 32,768 | 5 | 11.0 s | 4,538 | 969 | 0.69 |
+| 99 | 65,536 | 5 | 18.9 s | 1,608 | 2,705 | 0.38 |
+| 198 | 131,072 | 2 | 7.9 s | 1,421 | 3,052 | 0.08 |
+| 396 | 262,144 | 1 | 16.7 s | 1,289 | **3,358** | 0.08 |
+
+The per-transfer cost falls with the logarithm of the batch, as everywhere else
+here, but the batch cannot grow far enough for it to reach the data's 30 bytes.
+A 2^18-row trace at a FRI blowup of 5 aborted on this machine: the quotient
+domain is 32 times the trace, so 2^18 rows of 368 columns is about 12 GB. Low
+blowup with many queries is the way to a large batch, and it is better per
+transfer as well, since a bigger trace amortises more.
+
+Reaching 30 bytes a transfer would need roughly 17,000 in one proof, about 11
+million rows, some forty times what fits. **That is the case for recursion, and
+it is quantified now rather than assumed.**
+
+What v1 is worth without it: about 3,400 transfers a block, which at 600-second
+spacing is 5.6 transfers a second against L1's own 1.4. A four-fold improvement
+rather than the sixty-fold the data ceiling suggested. The sixty-fold is still
+there; it is behind recursion.
+
+Proving is cheap at that size: 0.08 core-seconds a transfer, so a
+block-filling batch is about 75 core-seconds, well inside one core.
+
+### What is still missing
+
+The signature and key-path constraints, which is authorisation. Also worth
+naming: nothing stops the recipient's balance exceeding MAX_MONEY, which the
+state implementation rejects, so that check belongs in the circuit before this
+is a complete transition rule.

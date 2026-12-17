@@ -37,3 +37,7 @@ path = "src/bin/chain-proof.rs"
 [[bin]]
 name = "update-proof"
 path = "src/bin/update-proof.rs"
+
+[[bin]]
+name = "transfer-proof"
+path = "src/bin/transfer-proof.rs"

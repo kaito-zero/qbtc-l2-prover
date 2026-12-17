@@ -20,4 +20,5 @@ pub mod chain;
 pub mod config;
 pub mod exit;
 pub mod perm;
+pub mod transfer;
 pub mod update;

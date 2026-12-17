@@ -277,6 +277,41 @@ against the state implementation: a trace built from a real tree and a real
 account change has to reach the tree's root before the change and the root it
 has after, neither of which the AIR is told.
 
+## Seventh result: the transfer circuit, and what bounds v1
+
+`crates/stark/merkle-air`'s `transfer` module lays out a transfer as 661 rows:
+the transaction digest, the sender's account update, the recipient's, the WOTS+
+key tree path, and the signature. It proves the state transition today: both
+accounts move from the public old root to the public new root, the sender's
+balance falls by the amount plus the fee, the recipient's rises by the amount,
+and the sender's counter steps by one and equals the nonce the transaction
+claims.
+
+The key-path and signature regions are laid out and run honest permutations but
+are not yet constrained, so this does not yet prove a transfer was authorised.
+The layout is final; the constraints are the remaining work.
+
+The measurement that matters is what bounds throughput
+(`results/transfer-batching.tsv`):
+
+| Transfers | Trace rows | Blowup | Bytes a transfer | Transfers a block |
+|---|---|---|---|---|
+| 32 | 32,768 | 5 | 4,538 | 969 |
+| 99 | 65,536 | 5 | 1,608 | 2,705 |
+| 396 | 262,144 | 1 | 1,289 | 3,358 |
+
+The data model put a 4.5 MB block at 49,443 transfers. The circuit says that is
+unreachable without recursion: the per-transfer cost falls with the logarithm of
+the batch, but the batch runs into memory first. A 2^18-row trace at blowup 5
+aborted here, since the quotient domain is 32 times the trace. Reaching the
+data's 30 bytes a transfer would need some 17,000 in one proof, about 11 million
+rows, forty times what fits.
+
+So v1 without recursion is about 3,400 transfers a block, 5.6 a second against
+L1's 1.4. A four-fold improvement rather than sixty. The sixty is behind
+recursion, and that is now a measured claim rather than an assumed one. Proving
+is not the constraint: 0.08 core-seconds a transfer.
+
 Details and the two spec questions this leaves are in `docs/design-notes.md`.
 
 ## Layout
