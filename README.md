@@ -280,25 +280,39 @@ has after, neither of which the AIR is told.
 ## Seventh result: the transfer circuit, and what bounds v1
 
 `crates/stark/merkle-air`'s `transfer` module lays out a transfer as 661 rows:
-the transaction digest, the sender's account update, the recipient's, the WOTS+
-key tree path, and the signature. It proves the state transition today: both
-accounts move from the public old root to the public new root, the sender's
-balance falls by the amount plus the fee, the recipient's rises by the amount,
-and the sender's counter steps by one and equals the nonce the transaction
-claims.
+the transaction digest, the sender's account update, the recipient's, the
+signature, and the WOTS+ key tree path.
 
-The key-path and signature regions are laid out and run honest permutations but
-are not yet constrained, so this does not yet prove a transfer was authorised.
-The layout is final; the constraints are the remaining work.
+It proves the state transition: both accounts move from the public old root to
+the public new root, the sender's balance falls by the amount plus the fee, the
+recipient's rises by the amount, and the sender's counter steps by one and
+equals the nonce the transaction claims.
+
+It also proves the transfer was authorised. The transaction digest's own digits
+say where each of 128 WOTS+ chains starts; the chains are walked to their ends;
+the ends fold into a one-time public key; and that key sits at leaf `nonce` of
+the key tree whose root is in the sender's account leaf. Since the nonce must
+equal the counter and the counter steps, a key signs once, and a second
+transfer under it has no satisfying trace rather than a forgeable signature.
+Eleven tests build the traces a forger would want -- another transfer's
+signature, another account's key, the wrong leaf of the right tree, a raised
+message digit with the chain walked forward so the public key never moves --
+and require a constraint to refuse each one. Two of them check *which* row
+caught the forgery, so they cannot quietly decay into testing something else.
+
+Constraining all that cost eight columns out of 376 and no rows at all: those
+512 signature rows were already in the 661, running honest permutations with
+nothing said about them (`results/authorisation-cost.txt`). So the throughput
+below is what it was before authorisation was proved.
 
 The measurement that matters is what bounds throughput
 (`results/transfer-batching.tsv`):
 
 | Transfers | Trace rows | Blowup | Bytes a transfer | Transfers a block |
 |---|---|---|---|---|
-| 32 | 32,768 | 5 | 4,538 | 969 |
-| 99 | 65,536 | 5 | 1,608 | 2,705 |
-| 396 | 262,144 | 1 | 1,289 | 3,358 |
+| 32 | 32,768 | 5 | 4,634 | 949 |
+| 99 | 65,536 | 5 | 1,584 | 2,745 |
+| 396 | 262,144 | 1 | 1,273 | 3,399 |
 
 The data model put a 4.5 MB block at 49,443 transfers. The circuit says that is
 unreachable without recursion: the per-transfer cost falls with the logarithm of

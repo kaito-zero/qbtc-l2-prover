@@ -1,0 +1,31 @@
+What constraining the signature and the key path cost the transfer circuit.
+
+Measured by running the same batches before and after, on the same machine,
+with the same FRI settings. The query count rises as the blowup falls so that
+every row is at a comparable soundness level: 20 queries at blowup 5, 50 at 2,
+100 at 1. Proving times on this two-core box vary about ten per cent run to
+run, so they are indicative; the column counts and proof sizes are not.
+
+                              before    after    change
+  main trace columns             368      376     +2.2%
+  preprocessed columns            19       38     +19 columns
+  rows a transfer                661      661     none
+  permutations a transfer        661      661     none
+
+  one transfer, blowup 5
+    proof bytes                 95298    99514    +4.4%
+  396 transfers, blowup 1, 100 queries
+    proof bytes                510529   504217    -1.2%
+    bytes a transfer             1289     1273
+    transfers a 4.43 MB block    3358     3399
+
+The throughput did not move. That is not luck: the 512 signature rows and the
+20 key-path rows were already in the 661, running honest permutations with
+nothing said about them, so the trace area they take was already paid for.
+Constraining them added eight carried columns, two witness columns inside rows
+the signature already had, and nineteen preprocessed markers.
+
+Which means the batching numbers reported earlier were not optimistic. They
+already carried the signature's cost in rows, and the figure that mattered --
+about 3,400 transfers a block, 5.6 a second against L1's 1.4 -- stands with
+authorisation actually proved.

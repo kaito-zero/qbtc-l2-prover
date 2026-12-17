@@ -7,11 +7,16 @@
 //!     0        the transaction digest
 //!     1..64    the sender's account update
 //!    65..128   the recipient's
-//!   129..148   the sender's WOTS+ key tree path
-//!   149..660   the signature
+//!   129..640   the signature
+//!   641..660   the sender's WOTS+ key tree path
 //! ```
 //!
-//! ## What is proved so far
+//! The signature runs before the key path so that the public key the chains
+//! fold up to is the input the path's first row reads, one row later. Carrying
+//! it the other way round would cost eight columns on all 661 rows to move a
+//! digest across a boundary that two adjacent rows already share.
+//!
+//! ## What is proved
 //!
 //! The state transition: the two accounts move from the public old root to the
 //! public new root, the sender's balance falls by the amount plus the fee, the
@@ -19,11 +24,32 @@
 //! equals the nonce the transaction claims, and the transaction digest is the
 //! hash of the fields all of that used.
 //!
-//! The last two regions are laid out and run honest permutations, but their
-//! constraints are not written yet, so **the circuit does not yet prove the
-//! transfer was authorised**. Until it does, a prover who knows the state can
-//! move anyone's balance. The layout is final so that adding them is an append
-//! rather than a rewrite.
+//! The authorisation: 128 WOTS+ chains are walked from the positions the
+//! transaction digest's own digits name to their ends, those ends fold into a
+//! one-time public key, and that key sits at leaf `nonce` of the key tree whose
+//! root is in the sender's account leaf. Since the nonce has to equal the
+//! counter and the counter steps, a key signs once; a second transfer under the
+//! same key has no satisfying trace rather than a forgeable signature.
+//!
+//! ## Why the digits cannot be chosen
+//!
+//! Two things hold them down, and it is worth being clear about which does
+//! what, because they are often run together.
+//!
+//! The first is the element binding. A chain's digit is `w - 1` minus the
+//! number of steps it applied, and the fifteen digits of one digest element
+//! have to add back up to that element, at their weights, on the row that
+//! closes it. So for a *given* transaction digest there is no freedom in the
+//! digits at all: raising one is caught there, even when the chain was walked
+//! forward so that the public key never moves.
+//!
+//! The second is the checksum, which the closing slots of the last five
+//! elements carry. It is not there for that case; it is there for the forger
+//! who goes looking for a *different* transfer whose digest happens to dominate
+//! this one's digit by digit. Any such digest has a smaller checksum, and
+//! reaching a smaller checksum digit means walking a chain backwards. Both
+//! sides of the sum are accumulated across the region and compared on its last
+//! row.
 //!
 //! ## Where the roots go
 //!
@@ -49,6 +75,7 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_mersenne_31::Mersenne31 as F;
 use qbtc_l2_state::hash::{DIGEST_ELEMS, Digest, Hasher};
 use qbtc_l2_state::limbs::LIMB_BITS;
+use qbtc_l2_state::keytree::Signer;
 use qbtc_l2_state::state::{Account, LEAF_ELEMS, StateTree, Transfer};
 
 use crate::perm::{self, DIGEST, WIDTH};
@@ -63,18 +90,46 @@ pub const UPDATE_ROWS: usize = 2 * (2 + PATH_LEVELS);
 /// Levels in an account's WOTS+ key tree.
 pub const KEY_PATH_LEVELS: usize = 20;
 
+/// Winternitz chain length for w = 4: three steps from position 0 to the end.
+pub const STEPS: usize = 3;
+
+/// Rows one chain occupies: its steps, then the row folding its end into the
+/// public key.
+pub const ROWS_PER_CHAIN: usize = STEPS + 1;
+
+/// Chains per signature, rounded up from the scheme's 125 to a power of two.
+pub const CHAINS: usize = 128;
+
+/// Digits an element's bits make at w = 4: thirty bits, two to a digit.
+pub const DIGITS_PER_ELEMENT: usize = 15;
+
+/// Chain slots an element gets: its digits, plus one that closes it.
+pub const SLOTS_PER_ELEMENT: usize = 16;
+
+/// Chains carrying checksum digits, in the closing slots of the last elements.
+pub const CHECKSUM_CHAINS: usize = 5;
+
+/// Closing slots before the checksum ones, which carry no digit at all.
+pub const SPARE_ELEMENTS: usize = DIGEST - CHECKSUM_CHAINS;
+
 /// Rows one signature occupies: 128 chains of three steps and a fold.
-pub const SIGNATURE_ROWS: usize = 512;
+pub const SIGNATURE_ROWS: usize = CHAINS * ROWS_PER_CHAIN;
 
 /// Where each region starts within a transfer.
 pub const DIGEST_ROW: usize = 0;
 pub const SENDER_BASE: usize = 1;
 pub const RECIPIENT_BASE: usize = SENDER_BASE + UPDATE_ROWS;
-pub const KEY_PATH_BASE: usize = RECIPIENT_BASE + UPDATE_ROWS;
-pub const SIGNATURE_BASE: usize = KEY_PATH_BASE + KEY_PATH_LEVELS;
+pub const SIGNATURE_BASE: usize = RECIPIENT_BASE + UPDATE_ROWS;
+pub const KEY_PATH_BASE: usize = SIGNATURE_BASE + SIGNATURE_ROWS;
 
 /// Rows one transfer occupies.
-pub const ROWS_PER_TRANSFER: usize = SIGNATURE_BASE + SIGNATURE_ROWS;
+pub const ROWS_PER_TRANSFER: usize = KEY_PATH_BASE + KEY_PATH_LEVELS;
+
+/// How a chain index and a step index combine into a tweak, so that no two hash
+/// calls in the scheme share an input. Mirrors `Wots::walk`.
+pub const fn tweak(chain: usize, step: usize) -> u32 {
+    ((chain as u32) << 8) | step as u32
+}
 
 /// Limbs a balance or an amount takes.
 pub const LIMBS: usize = 2;
@@ -106,8 +161,18 @@ pub const MID_ROOT: usize = TOTAL + LIMBS;
 pub const SENDER_NEW: usize = MID_ROOT + DIGEST;
 pub const RECIPIENT_NEW: usize = SENDER_NEW + LIMBS;
 
+/// The root of the sender's WOTS+ key tree, read off its account leaf on row 1
+/// and reached by the key path on row 660.
+///
+/// The only column the authorisation adds. Everything else it needs lives in
+/// columns the update rows use and the signature rows do not.
+pub const AUTH_ROOT: usize = RECIPIENT_NEW + LIMBS;
+
+/// Where the carried block ends.
+pub const CARRIED_END: usize = AUTH_ROOT + DIGEST;
+
 /// One bit of a range-checked value, and those bits accumulated.
-pub const RBIT: usize = RECIPIENT_NEW + LIMBS;
+pub const RBIT: usize = CARRIED_END;
 pub const RACC: usize = RBIT + 1;
 
 /// The state root this transfer starts from.
@@ -139,6 +204,48 @@ pub const CARRY: usize = IDX + 1;
 pub const SENDER_BORROW: usize = CARRY + 1;
 pub const RECIPIENT_BORROW: usize = SENDER_BORROW + 1;
 
+// --- the same columns, under the names the signature region uses ------------
+//
+// A region column is only ever read under its own region's marker, so the
+// signature can spend the update's columns rather than ask for its own. The
+// aliases are what keep that legible: `V` and `OLD` are one column, used by two
+// regions that never share a row.
+
+/// The value entering this row: the signature element on a chain's first row,
+/// and the chain's end on its fold row. Shares the old side's digest columns.
+pub const V: usize = OLD;
+
+/// The running digest over the chain ends. Shares the new side's.
+pub const ACC: usize = NEW;
+
+/// Whether this row's step is applied. Boolean, and non-decreasing within a
+/// chain. Shares the path bit, which is boolean on every row anyway.
+pub const ACTIVE: usize = BIT;
+
+/// Which chain this row belongs to; with the step index it makes the tweak.
+/// Shares the path index.
+pub const CHAIN: usize = IDX;
+
+/// Flags applied so far in this chain. On a fold row this is the whole count,
+/// and the chain's digit is `STEPS - APPLIED`.
+pub const APPLIED: usize = SIB;
+
+/// This element's digits accumulated back into the element, to be checked
+/// against the transaction digest.
+pub const BITACC: usize = SIB + 1;
+
+/// The checksum as the message digits define it: the sum of `w - 1 - digit`.
+pub const CSUM: usize = SIB + 2;
+
+/// The checksum as the checksum digits spell it, so the two can be compared.
+pub const CSDIG: usize = SIB + 3;
+
+/// The bit above the thirty a message element carries, and the witness that
+/// rules out the one aliasing pair. Read only on the eight rows that close an
+/// element. See [`crate::canonical`].
+pub const MSG_TOP: usize = SIB + 4;
+pub const MSG_ALIAS: usize = SIB + 5;
+
 /// Where the permutation's own columns start.
 pub const PERM: usize = RECIPIENT_BORROW + 1;
 
@@ -167,8 +274,14 @@ const RANGED: [(usize, usize); 3] = [
 /// Bits the range check covers: the low limb of each derived value.
 pub const RANGE_BITS: usize = RANGED.len() * LIMB_BITS as usize;
 
+/// Where the signature's markers start among the preprocessed columns.
+const SIG_MARKS: usize = 16 + RANGED.len();
+
+/// Where the key path's start.
+const KEY_MARKS: usize = SIG_MARKS + 8 + DIGEST;
+
 /// Preprocessed columns, in the order [`Marks::read`] expects.
-pub const PREPROCESSED_COLS: usize = 16 + RANGED.len();
+pub const PREPROCESSED_COLS: usize = KEY_MARKS + 3;
 
 /// Proves a batch of transfers.
 #[derive(Clone, Copy, Debug)]
@@ -234,6 +347,36 @@ struct Marks<E> {
     /// The last transfer's last row, where the batch reaches the public new
     /// root.
     final_root: E,
+
+    // --- the signature ---
+    /// A chain's step row.
+    sig_step: E,
+    /// The last step row of a chain, where the rising flags stop being checked.
+    sig_last_step: E,
+    /// A chain's fold row.
+    sig_fold: E,
+    /// The step index, for the tweak.
+    sig_index: E,
+    /// The signature region's first row, where its counters start from zero.
+    sig_first: E,
+    /// A chain's first step row, where the applied-flag count starts over.
+    sig_first_step: E,
+    /// The region's last fold row, where the public key is complete and the two
+    /// checksums have to agree.
+    sig_last: E,
+    /// On a fold row, the weight this chain's digit carries in its element:
+    /// `4^slot`, and zero in a closing slot.
+    sig_weight: E,
+    /// One per digest element, marking the fold row of its closing slot.
+    sig_closing: Vec<E>,
+
+    // --- the key path ---
+    /// A key path row.
+    key_row: E,
+    /// Its first, which reads the public key the signature just folded.
+    key_first: E,
+    /// Its last, which has to reach the account's key tree root.
+    key_last: E,
 }
 
 impl<E: Clone> Marks<E> {
@@ -256,6 +399,18 @@ impl<E: Clone> Marks<E> {
             transfer_last: values[14].clone(),
             limb_end: values[15..15 + RANGED.len()].to_vec(),
             final_root: values[15 + RANGED.len()].clone(),
+            sig_step: values[SIG_MARKS].clone(),
+            sig_last_step: values[SIG_MARKS + 1].clone(),
+            sig_fold: values[SIG_MARKS + 2].clone(),
+            sig_index: values[SIG_MARKS + 3].clone(),
+            sig_first: values[SIG_MARKS + 4].clone(),
+            sig_first_step: values[SIG_MARKS + 5].clone(),
+            sig_last: values[SIG_MARKS + 6].clone(),
+            sig_weight: values[SIG_MARKS + 7].clone(),
+            sig_closing: values[SIG_MARKS + 8..SIG_MARKS + 8 + DIGEST].to_vec(),
+            key_row: values[KEY_MARKS].clone(),
+            key_first: values[KEY_MARKS + 1].clone(),
+            key_last: values[KEY_MARKS + 2].clone(),
         }
     }
 }
@@ -283,12 +438,12 @@ pub fn region(row: usize, transfers: usize) -> Region {
         Region::Digest
     } else if within < RECIPIENT_BASE {
         Region::Update { sender: true, offset: within - SENDER_BASE }
-    } else if within < KEY_PATH_BASE {
-        Region::Update { sender: false, offset: within - RECIPIENT_BASE }
     } else if within < SIGNATURE_BASE {
-        Region::KeyPath { level: within - KEY_PATH_BASE }
-    } else {
+        Region::Update { sender: false, offset: within - RECIPIENT_BASE }
+    } else if within < KEY_PATH_BASE {
         Region::Signature { offset: within - SIGNATURE_BASE }
+    } else {
+        Region::KeyPath { level: within - KEY_PATH_BASE }
     }
 }
 
@@ -360,6 +515,31 @@ impl BaseAir<F> for TransferAir {
                 transfer_of(row) + 1 == self.transfers
                     && matches!(r, Region::Update { sender: false, offset: NEW_LAST }),
             );
+            if let Region::Signature { offset } = r {
+                let (chain, step) = (offset / ROWS_PER_CHAIN, offset % ROWS_PER_CHAIN);
+                let slot = chain % SLOTS_PER_ELEMENT;
+                let element = chain / SLOTS_PER_ELEMENT;
+                cells[SIG_MARKS] = F::from_bool(step < STEPS);
+                cells[SIG_MARKS + 1] = F::from_bool(step == STEPS - 1);
+                cells[SIG_MARKS + 2] = F::from_bool(step == STEPS);
+                cells[SIG_MARKS + 3] = F::from_usize(step.min(STEPS));
+                cells[SIG_MARKS + 4] = F::from_bool(offset == 0);
+                cells[SIG_MARKS + 5] = F::from_bool(step == 0);
+                cells[SIG_MARKS + 6] = F::from_bool(offset == SIGNATURE_ROWS - 1);
+                cells[SIG_MARKS + 7] = if step == STEPS && slot < DIGITS_PER_ELEMENT {
+                    F::from_u64(1 << (2 * slot))
+                } else {
+                    F::ZERO
+                };
+                if step == STEPS && slot == DIGITS_PER_ELEMENT {
+                    cells[SIG_MARKS + 8 + element] = F::ONE;
+                }
+            }
+            if let Region::KeyPath { level } = r {
+                cells[KEY_MARKS] = F::ONE;
+                cells[KEY_MARKS + 1] = F::from_bool(level == 0);
+                cells[KEY_MARKS + 2] = F::from_bool(level + 1 == KEY_PATH_LEVELS);
+            }
         }
         Some(RowMajorMatrix::new(values, PREPROCESSED_COLS))
     }
@@ -395,6 +575,11 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
         builder.assert_bool(bit.clone());
         let rbit: AB::Expr = local[RBIT].into();
         builder.assert_bool(rbit.clone());
+
+        // The three update markers partition an update's sixty-four rows, so
+        // their sum is the region itself.
+        let update =
+            mark.leaf_first.clone() + mark.leaf_second.clone() + mark.path.clone();
 
         let new_side = mark.new_side.clone();
         let side = |i: usize| -> AB::Expr {
@@ -553,6 +738,157 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
             );
         }
 
+        // --- the signature ------------------------------------------------------
+        //
+        // The same machinery as the standalone chain AIR, on the columns the
+        // update rows leave idle: the running chain value shares the old side's
+        // digest columns, the public key accumulator the new side's, and the
+        // four counters the first four sibling columns.
+        let active: AB::Expr = local[ACTIVE].into();
+        let applied: AB::Expr = local[APPLIED].into();
+        // Valid on a fold row, where every flag of the chain has been counted.
+        // A sum of three booleans, so the digit is in range with nothing
+        // further to constrain.
+        let digit = AB::Expr::from_usize(STEPS) - applied.clone();
+        let closing_slot: AB::Expr = mark
+            .sig_closing
+            .iter()
+            .fold(AB::Expr::ZERO, |acc, m| acc + m.clone());
+        // The closing slots of the last elements spell the checksum in base w.
+        let checksum_weight = mark.sig_closing[SPARE_ELEMENTS..]
+            .iter()
+            .enumerate()
+            .fold(AB::Expr::ZERO, |acc, (k, m)| {
+                acc + m.clone() * AB::Expr::from_u64(1 << (2 * k))
+            });
+        {
+            // A step row compresses the running value against a block holding
+            // only the tweak, which is where `Hasher::chain_step` puts it.
+            for i in 0..DIGEST {
+                builder.assert_zero(
+                    mark.sig_step.clone() * (at(&local, INPUTS, i) - at(&local, V, i)),
+                );
+            }
+            let chain: AB::Expr = local[CHAIN].into();
+            let tweak = chain * AB::Expr::from_u32(256) + mark.sig_index.clone();
+            builder
+                .assert_zero(mark.sig_step.clone() * (at(&local, INPUTS + DIGEST, 0) - tweak));
+            for i in 1..DIGEST {
+                builder.assert_zero(mark.sig_step.clone() * at(&local, INPUTS + DIGEST, i));
+            }
+
+            // A fold row folds the chain's end into the digest over all ends.
+            for i in 0..DIGEST {
+                builder.assert_zero(
+                    mark.sig_fold.clone() * (at(&local, INPUTS, i) - at(&local, ACC, i)),
+                );
+                builder.assert_zero(
+                    mark.sig_fold.clone() * (at(&local, INPUTS + DIGEST, i) - at(&local, V, i)),
+                );
+            }
+
+            // The region starts with an empty key and empty counters.
+            let first = mark.sig_first.clone();
+            builder.assert_zero(first.clone() * at(&local, CHAIN, 0));
+            builder.assert_zero(first.clone() * at(&local, BITACC, 0));
+            builder.assert_zero(first.clone() * at(&local, CSUM, 0));
+            builder.assert_zero(first.clone() * at(&local, CSDIG, 0));
+            for i in 0..DIGEST {
+                builder.assert_zero(first.clone() * at(&local, ACC, i));
+            }
+
+            // Each chain's flag count starts over.
+            builder.assert_zero(mark.sig_first_step.clone() * applied.clone());
+
+            // An element's digits have to rebuild the element of the
+            // transaction digest they came from. This is what makes the chains
+            // a signature over *this* transfer rather than over anything.
+            //
+            // What is signed is the low thirty bits of each element, not the
+            // element: a Mersenne31 element is thirty-one bits and fifteen
+            // base-four digits reach thirty. So the digits rebuild the low
+            // part, and the split states how that relates to the element the
+            // digest row produced. The accumulator needs no range check of its
+            // own: fifteen digits of two bits at weights `4^slot` cannot exceed
+            // `2^30 - 1` whatever the prover puts in them.
+            for (e, closing_e) in mark.sig_closing.iter().enumerate() {
+                crate::canonical::eval_split(
+                    builder,
+                    closing_e.clone(),
+                    at(&local, TXD, e),
+                    at(&local, BITACC, 0),
+                    at(&local, MSG_TOP, 0),
+                    at(&local, MSG_ALIAS, 0),
+                );
+            }
+
+            // The closing slots before the checksum ones carry no digit, so
+            // their chains are walked their full length.
+            let unused: AB::Expr = mark.sig_closing[..SPARE_ELEMENTS]
+                .iter()
+                .fold(AB::Expr::ZERO, |acc, m| acc + m.clone());
+            builder.assert_zero(unused * digit.clone());
+
+            // The region's last row closes the final element, so both
+            // checksums are complete and have to agree. Without this a forger
+            // could walk every digit forward and claim a larger message.
+            builder.assert_zero(
+                mark.sig_last.clone()
+                    * (at(&local, CSDIG, 0) + digit.clone() * checksum_weight.clone()
+                        - at(&local, CSUM, 0)),
+            );
+        }
+
+        // --- the key tree path ----------------------------------------------------
+        //
+        // The public key the signature folded sits at leaf `nonce` of the key
+        // tree in the sender's account leaf. The running digest is the
+        // accumulator column the signature just finished with, so the public
+        // key crosses the boundary as an ordinary row-to-row advance.
+        {
+            let gate = mark.key_row.clone();
+            for i in 0..DIGEST {
+                let left = at(&local, INPUTS, i);
+                let right = at(&local, INPUTS + DIGEST, i);
+                let sib = at(&local, SIB, i);
+                let running = at(&local, ACC, i);
+                builder.assert_zero(
+                    gate.clone()
+                        * (AB::Expr::ONE - bit.clone())
+                        * ((left.clone() - running.clone()) + (right.clone() - sib.clone())),
+                );
+                builder.assert_zero(
+                    gate.clone() * bit.clone() * ((left - sib) + (right - running)),
+                );
+            }
+
+            // The leaf is the one the nonce names, and twenty levels consume
+            // the whole of it, which is what bounds the nonce.
+            builder.assert_zero(
+                mark.key_first.clone() * (at(&local, IDX, 0) - at(&local, NONCE, 0)),
+            );
+            builder.assert_zero(
+                mark.key_last.clone() * (at(&local, IDX, 0) - bit.clone()),
+            );
+
+            // And the root it climbs to is the account's.
+            for i in 0..DIGEST {
+                builder.assert_zero(
+                    mark.key_last.clone() * (out(&local, i) - at(&local, AUTH_ROOT, i)),
+                );
+            }
+        }
+
+        // The key tree root is read off the sender's leaf, where the account's
+        // own fields are stated. The update already holds it fixed across the
+        // transfer, so binding the old leaf binds the new one too.
+        for i in 0..DIGEST {
+            builder.assert_zero(
+                mark.sender_arith.clone()
+                    * (at(&local, AUTH_ROOT, i) - at(&local, INPUTS, COUNTER + 1 + i)),
+            );
+        }
+
         // --- the range checks -------------------------------------------------
         let accumulated = at(&local, RACC, 0) + rbit * mark.weight.clone();
         for (k, end) in mark.limb_end.iter().enumerate() {
@@ -565,9 +901,15 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
         let mut t = builder.when_transition();
 
         // Each row advances its own side and leaves the other alone.
+        //
+        // Only within an update: the signature and the key path spend the same
+        // two digest columns under their own rules, and the last update row of
+        // a transfer is excluded so that it does not reach across the boundary
+        // and hand its root to the signature's accumulator, which starts empty.
+        let advancing = update.clone() - mark.recipient_new_last.clone();
         for i in 0..DIGEST {
-            let advance_new = new_side.clone();
-            let advance_old = AB::Expr::ONE - new_side.clone();
+            let advance_new = advancing.clone() * new_side.clone();
+            let advance_old = advancing.clone() * (AB::Expr::ONE - new_side.clone());
             t.assert_zero(advance_old.clone() * (at(&next, OLD, i) - out(&local, i)));
             t.assert_zero(advance_old.clone() * (at(&next, NEW, i) - at(&local, NEW, i)));
             t.assert_zero(advance_new.clone() * (at(&next, NEW, i) - out(&local, i)));
@@ -584,7 +926,7 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
         t.assert_zero(paired * (at(&next, IDX, 0) - at(&local, IDX, 0)));
         let new_path = mark.path.clone() * new_side.clone();
         t.assert_zero(
-            new_path * (at(&local, IDX, 0) - bit - at(&next, IDX, 0) - at(&next, IDX, 0)),
+            new_path * (at(&local, IDX, 0) - bit.clone() - at(&next, IDX, 0) - at(&next, IDX, 0)),
         );
 
         // The root advances once a transfer has finished with both accounts.
@@ -598,9 +940,101 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
             );
         }
 
+        // --- what the signature carries ------------------------------------------
+        //
+        // The running value advances only where the step is applied: a chain
+        // whose digit is already the end carries its signature element
+        // through untouched.
+        for i in 0..DIGEST {
+            let carried = (AB::Expr::ONE - active.clone()) * at(&local, V, i)
+                + active.clone() * out(&local, i);
+            t.assert_zero(mark.sig_step.clone() * (at(&next, V, i) - carried));
+        }
+
+        // The flags rise once and never fall, so a chain's applied steps are
+        // the contiguous tail the scheme defines rather than any subset of
+        // three. Without this a forger could skip a step in the middle.
+        let next_active: AB::Expr = next[ACTIVE].into();
+        t.assert_zero(
+            (mark.sig_step.clone() - mark.sig_last_step.clone())
+                * active.clone()
+                * (AB::Expr::ONE - next_active),
+        );
+
+        // The chain index holds across a chain and advances on its fold. Not
+        // at the region's last fold, where the key path takes the column over.
+        let next_chain: AB::Expr = next[CHAIN].into();
+        t.assert_zero(
+            mark.sig_step.clone() * (next_chain.clone() - at(&local, CHAIN, 0)),
+        );
+        t.assert_zero(
+            (mark.sig_fold.clone() - mark.sig_last.clone())
+                * (next_chain - at(&local, CHAIN, 0) - AB::Expr::ONE),
+        );
+
+        // The key accumulator takes a chain end on each fold and stands still
+        // between. The fold case is deliberately left on at the region's last
+        // row: that is how the finished public key reaches the key path.
+        for i in 0..DIGEST {
+            t.assert_zero(mark.sig_fold.clone() * (at(&next, ACC, i) - out(&local, i)));
+            t.assert_zero(
+                mark.sig_step.clone() * (at(&next, ACC, i) - at(&local, ACC, i)),
+            );
+        }
+
+        // The flag count rises across a chain's step rows.
+        let next_applied: AB::Expr = next[APPLIED].into();
+        t.assert_zero(
+            mark.sig_step.clone() * (next_applied - applied.clone() - active.clone()),
+        );
+
+        // The three accumulators take what a fold row produced and stand still
+        // between, and are let go at the region's last row, where they have
+        // already been checked and the key path wants the columns.
+        {
+            let folding = mark.sig_fold.clone() - mark.sig_last.clone();
+            let holding = mark.sig_step.clone();
+            let bitacc = at(&local, BITACC, 0);
+            t.assert_zero(
+                folding.clone()
+                    * (at(&next, BITACC, 0)
+                        - (AB::Expr::ONE - closing_slot.clone())
+                            * (bitacc.clone() + digit.clone() * mark.sig_weight.clone())),
+            );
+            t.assert_zero(holding.clone() * (at(&next, BITACC, 0) - bitacc));
+
+            // The checksum the message digits imply is the sum of
+            // `w - 1 - digit`, which is the sum of the flag counts.
+            let csum = at(&local, CSUM, 0);
+            t.assert_zero(
+                folding.clone()
+                    * (at(&next, CSUM, 0)
+                        - csum.clone()
+                        - applied * (AB::Expr::ONE - closing_slot.clone())),
+            );
+            t.assert_zero(holding.clone() * (at(&next, CSUM, 0) - csum));
+
+            // And the checksum the checksum digits spell.
+            let csdig = at(&local, CSDIG, 0);
+            t.assert_zero(
+                folding * (at(&next, CSDIG, 0) - csdig.clone() - digit * checksum_weight),
+            );
+            t.assert_zero(holding * (at(&next, CSDIG, 0) - csdig));
+        }
+
+        // --- what the key path carries --------------------------------------------
+        let climbing = mark.key_row.clone() - mark.key_last.clone();
+        for i in 0..DIGEST {
+            t.assert_zero(climbing.clone() * (at(&next, ACC, i) - out(&local, i)));
+        }
+        t.assert_zero(
+            climbing
+                * (at(&local, IDX, 0) - bit.clone() - at(&next, IDX, 0) - at(&next, IDX, 0)),
+        );
+
         // Everything about the transfer holds for the length of it.
         let within_transfer = AB::Expr::ONE - mark.transfer_last.clone();
-        for col in TXD..=RECIPIENT_NEW + LIMBS - 1 {
+        for col in TXD..CARRIED_END {
             t.assert_zero(
                 within_transfer.clone() * (at(&next, col, 0) - at(&local, col, 0)),
             );
@@ -638,6 +1072,17 @@ pub struct Witness {
     pub recipient_siblings: Vec<Digest>,
     /// The root between the two updates.
     pub mid_root: Digest,
+    /// The sender's signature over the transaction digest, one element a
+    /// chain, in the circuit's chain order.
+    pub signature: Vec<Digest>,
+    /// The digit each of those chains stops at.
+    pub digits: Vec<u8>,
+    /// The key tree path from the one-time key the nonce names.
+    pub key_siblings: Vec<Digest>,
+    /// The one-time public key the chains fold up to, which is that path's
+    /// leaf. Derivable from the signature, but the trace would have to run the
+    /// chains twice to get it.
+    pub signature_public_key: Digest,
 }
 
 /// Apply a transfer to the tree and collect what proving it needs.
@@ -646,16 +1091,31 @@ pub struct Witness {
 /// recipient's path climbs through the tree the sender's write left behind, so
 /// reading both up front would prove the wrong thing.
 ///
+/// The sender signs the transaction digest with the one-time key its nonce
+/// names, so the signer has to be the account's.
+///
 /// # Panics
 ///
-/// If the sender cannot cover the amount and the fee, or the nonce does not
-/// match the sender's counter. The circuit cannot express a failed transfer, so
-/// a caller has to have checked it.
-pub fn prepare(tree: &mut StateTree, h: &Hasher, tx: &Transfer) -> Witness {
+/// If the sender cannot cover the amount and the fee, the nonce does not match
+/// the sender's counter, or the signer's key tree root is not the one in the
+/// sender's leaf. The circuit cannot express a failed transfer, so a caller has
+/// to have checked it.
+pub fn prepare(
+    tree: &mut StateTree,
+    h: &Hasher,
+    signer: &Signer,
+    tx: &Transfer,
+) -> Witness {
     let old_root = tree.root();
     let sender_before = tree.account(tx.sender_id);
     let recipient_before_read = tree.account(tx.recipient_id);
     assert_eq!(tx.nonce, sender_before.leaf_counter, "the nonce is not the counter");
+    assert_eq!(
+        sender_before.l2_auth_root,
+        signer.root(),
+        "the signer does not hold the account's key tree"
+    );
+    let signed = signer.sign(h, &tx.digest(h), tx.nonce);
     let total = tx.amount.checked_add(tx.fee).expect("amount plus fee overflows");
     assert!(sender_before.balance >= total, "the sender cannot cover it");
 
@@ -683,6 +1143,10 @@ pub fn prepare(tree: &mut StateTree, h: &Hasher, tx: &Transfer) -> Witness {
         sender_siblings,
         recipient_siblings,
         mid_root,
+        signature: signed.signature,
+        digits: signed.digits,
+        key_siblings: signed.key_siblings,
+        signature_public_key: signed.public_key,
     }
 }
 
@@ -703,7 +1167,13 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
 
     // Carried columns hold whatever the last transfer left them at, which is
     // what the padding rows past the batch keep.
-    let mut carried = vec![F::ZERO; RECIPIENT_NEW + LIMBS];
+    let mut carried = vec![F::ZERO; CARRIED_END];
+    // What the signature and the key path carry between their own rows.
+    let mut chain_value = [F::ZERO; DIGEST];
+    let mut key_acc = [F::ZERO; DIGEST];
+    let mut bitacc = F::ZERO;
+    let mut csum = F::ZERO;
+    let mut csdig = F::ZERO;
     let mut side_value = [[F::ZERO; DIGEST_ELEMS]; 2];
     let mut racc = F::ZERO;
     // The root each transfer starts from: the first one's, then whatever the
@@ -719,7 +1189,7 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
         if r != Region::Padding && row % ROWS_PER_TRANSFER == 0 {
             let w = &batch[transfer];
             let total = w.tx.amount + w.tx.fee;
-            carried = vec![F::ZERO; RECIPIENT_NEW + LIMBS];
+            carried = vec![F::ZERO; CARRIED_END];
             let digest = w.tx.digest(&h);
             carried[TXD..TXD + DIGEST].copy_from_slice(&digest);
             carried[SENDER_ID] = F::from_u32(w.tx.sender_id);
@@ -733,6 +1203,8 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
             }
             carried[NONCE] = F::from_u32(w.tx.nonce);
             carried[MID_ROOT..MID_ROOT + DIGEST].copy_from_slice(&w.mid_root);
+            carried[AUTH_ROOT..AUTH_ROOT + DIGEST]
+                .copy_from_slice(&w.sender_before.l2_auth_root);
         }
 
         {
@@ -835,14 +1307,115 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
                 }
                 state
             }
-            // Laid out but not yet constrained: an honest permutation of zeros.
-            Region::KeyPath { .. } | Region::Signature { .. } | Region::Padding => {
-                [F::ZERO; WIDTH]
+            Region::Signature { offset } => {
+                let w = &batch[transfer];
+                let (chain, step) = (offset / ROWS_PER_CHAIN, offset % ROWS_PER_CHAIN);
+                let digit = w.digits[chain] as usize;
+                if offset == 0 {
+                    // The region starts with an empty key and empty counters.
+                    chain_value = w.signature[0];
+                    key_acc = [F::ZERO; DIGEST];
+                    bitacc = F::ZERO;
+                    csum = F::ZERO;
+                    csdig = F::ZERO;
+                }
+                {
+                    let cells = &mut values[start..start + WIDTH_COLS];
+                    cells[V..V + DIGEST].copy_from_slice(&chain_value);
+                    cells[ACC..ACC + DIGEST].copy_from_slice(&key_acc);
+                    cells[CHAIN] = F::from_usize(chain);
+                    cells[BITACC] = bitacc;
+                    cells[CSUM] = csum;
+                    cells[CSDIG] = csdig;
+                }
+                if step < STEPS {
+                    // The step is applied from the digit's position onward.
+                    let on = step >= digit;
+                    values[start + APPLIED] = F::from_usize(step.saturating_sub(digit));
+                    values[start + ACTIVE] = F::from_bool(on);
+                    let mut state = [F::ZERO; WIDTH];
+                    state[..DIGEST].copy_from_slice(&chain_value);
+                    state[DIGEST] = F::from_u32(tweak(chain, step));
+                    state
+                } else {
+                    values[start + APPLIED] = F::from_usize(STEPS - digit);
+                    let slot = chain % SLOTS_PER_ELEMENT;
+                    let element = chain / SLOTS_PER_ELEMENT;
+                    if slot == DIGITS_PER_ELEMENT {
+                        // This row closes an element, so it states how the
+                        // digits it accumulated relate to the digest element.
+                        let (_, top) = crate::canonical::split(carried[TXD + element]);
+                        values[start + MSG_TOP] = top;
+                        values[start + MSG_ALIAS] =
+                            crate::canonical::alias_witness(bitacc, top);
+                    }
+                    let mut state = [F::ZERO; WIDTH];
+                    state[..DIGEST].copy_from_slice(&key_acc);
+                    state[DIGEST..].copy_from_slice(&chain_value);
+                    state
+                }
             }
+            Region::KeyPath { level } => {
+                let w = &batch[transfer];
+                if level == 0 {
+                    key_acc = w.signature_public_key;
+                }
+                let index = u64::from(w.tx.nonce) >> level;
+                let sibling = w.key_siblings[level];
+                {
+                    let cells = &mut values[start..start + WIDTH_COLS];
+                    cells[ACC..ACC + DIGEST].copy_from_slice(&key_acc);
+                    cells[SIB..SIB + DIGEST].copy_from_slice(&sibling);
+                    cells[BIT] = F::from_u64(index & 1);
+                    cells[IDX] = F::from_u64(index);
+                }
+                let (left, right) = if index & 1 == 0 {
+                    (key_acc, sibling)
+                } else {
+                    (sibling, key_acc)
+                };
+                let mut state = [F::ZERO; WIDTH];
+                state[..DIGEST].copy_from_slice(&left);
+                state[DIGEST..].copy_from_slice(&right);
+                state
+            }
+            Region::Padding => [F::ZERO; WIDTH],
         };
 
         let cells = &mut values[start..start + WIDTH_COLS];
         let produced = perm::fill(cells, PERM, state);
+        match r {
+            Region::Signature { offset } => {
+                let (chain, step) = (offset / ROWS_PER_CHAIN, offset % ROWS_PER_CHAIN);
+                if step < STEPS {
+                    if values[start + ACTIVE] == F::ONE {
+                        chain_value = produced;
+                    }
+                } else {
+                    key_acc = produced;
+                    chain_value = batch[transfer]
+                        .signature
+                        .get(chain + 1)
+                        .copied()
+                        .unwrap_or([F::ZERO; DIGEST]);
+                    let digit = batch[transfer].digits[chain] as usize;
+                    let slot = chain % SLOTS_PER_ELEMENT;
+                    let element = chain / SLOTS_PER_ELEMENT;
+                    if slot < DIGITS_PER_ELEMENT {
+                        bitacc += F::from_usize(digit) * F::from_u64(1 << (2 * slot));
+                        csum += F::from_usize(STEPS - digit);
+                    } else {
+                        bitacc = F::ZERO;
+                        if element >= SPARE_ELEMENTS {
+                            csdig += F::from_usize(digit)
+                                * F::from_u64(1 << (2 * (element - SPARE_ELEMENTS)));
+                        }
+                    }
+                }
+            }
+            Region::KeyPath { .. } => key_acc = produced,
+            _ => {}
+        }
         side_value[which] = produced;
         if let Region::Update { sender: false, offset: NEW_LAST } = r {
             root = produced;
@@ -873,9 +1446,45 @@ mod tests {
         assert_eq!(UPDATE_ROWS, 64);
         assert_eq!(SENDER_BASE, 1);
         assert_eq!(RECIPIENT_BASE, 65);
-        assert_eq!(KEY_PATH_BASE, 129);
-        assert_eq!(SIGNATURE_BASE, 149);
+        assert_eq!(SIGNATURE_BASE, 129);
+        assert_eq!(SIGNATURE_ROWS, 512);
+        assert_eq!(KEY_PATH_BASE, 641);
         assert_eq!(ROWS_PER_TRANSFER, 661);
+    }
+
+    /// The signature's last row and the key path's first have to be adjacent,
+    /// since that is how the public key crosses between them.
+    #[test]
+    fn the_public_key_crosses_on_one_row_boundary() {
+        assert_eq!(SIGNATURE_BASE + SIGNATURE_ROWS, KEY_PATH_BASE);
+    }
+
+    /// Five hundred permutations of real work in five hundred and twelve rows,
+    /// with only the three padding chains wasted.
+    #[test]
+    fn the_signature_fills_its_rows() {
+        assert_eq!(CHAINS * ROWS_PER_CHAIN, SIGNATURE_ROWS);
+        assert_eq!(DIGEST * SLOTS_PER_ELEMENT, CHAINS);
+        assert_eq!(SPARE_ELEMENTS + CHECKSUM_CHAINS, DIGEST);
+    }
+
+    /// The tweak has to match the reference implementation's, or a circuit
+    /// proof would not correspond to any signature the signer can produce.
+    #[test]
+    fn the_tweak_matches_the_reference() {
+        assert_eq!(tweak(0, 0), 0);
+        assert_eq!(tweak(1, 2), 258);
+        assert_eq!(tweak(125, 1), (125 << 8) | 1);
+    }
+
+    /// Fifteen base-four digits reach `2^30 - 1`, so the accumulator the
+    /// digits build cannot overflow the thirty bits the split gives it and
+    /// needs no range check of its own.
+    #[test]
+    fn the_digit_accumulator_cannot_exceed_thirty_bits() {
+        let largest: u64 =
+            (0..DIGITS_PER_ELEMENT).map(|slot| (STEPS as u64) << (2 * slot)).sum();
+        assert_eq!(largest, (1 << LIMB_BITS) - 1);
     }
 
     /// The range bits have to fit in the rows before the row that checks them.

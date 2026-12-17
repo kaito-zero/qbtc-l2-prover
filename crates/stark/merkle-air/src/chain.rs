@@ -23,13 +23,21 @@
 //! steps are the contiguous tail `digit..w-1` that the scheme defines, rather
 //! than any subset. The digit is `(w - 1) - sum(active)`.
 //!
-//! ## What this does not yet prove
+//! ## Two modes, and what each proves
 //!
-//! The digits are witness data. Tying them to the public message digest needs
-//! the message's 240 bits decomposed and the checksum recomputed, which does
-//! not fit the four-row-per-chain shape and wants a region of its own. Until
-//! that exists this AIR proves that *some* digits walk the signature to the
-//! public key, which is the chain machinery but not yet a signature check.
+//! [`ChainAir::new`] leaves the digits as witness data, so it proves that
+//! *some* digits walk the signature to the public key. That is the chain
+//! machinery, not a signature check, and it is the mode the batching
+//! measurements use because it takes any number of signatures in one proof.
+//!
+//! [`ChainAir::binding`] ties the digits to a public message, which makes it a
+//! verification, at the cost of one public message per signature and so one
+//! signature per proof.
+//!
+//! The transfer circuit does neither: it binds the digits to a digest it
+//! computes in the same trace, so there is no public message to pay for and a
+//! batch can hold as many transfers as the trace has room for. This AIR stays
+//! as the place the chain machinery is measured on its own.
 
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::PrimeCharacteristicRing;

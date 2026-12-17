@@ -16,6 +16,8 @@ use qbtc_l2_merkle_air::transfer::{
     PATH_LEVELS, ROWS_PER_TRANSFER, TransferAir, WIDTH_COLS, generate_trace, prepare,
 };
 use qbtc_l2_state::hash::Hasher;
+use qbtc_l2_state::keytree::Signer;
+use qbtc_l2_state::wots::Wots;
 use qbtc_l2_state::state::{Account, StateTree, Transfer};
 
 /// Bytes a transfer costs L1 as data, from the throughput model.
@@ -51,12 +53,23 @@ fn main() {
 
     let h = Hasher::new();
     let mut tree = StateTree::new(&h, PATH_LEVELS as u32);
+    // Every sender needs a key tree, since the circuit checks the signature
+    // against the root in its leaf. One key each: every transfer here is the
+    // account's first, so it spends leaf zero.
+    let signers: Vec<Signer> = (0..transfers as u32)
+        .map(|n| {
+            let seed = core::array::from_fn(|i| F::from_u32(i as u32 + n + 1));
+            Signer::new(&h, Wots::W4, seed, 1)
+        })
+        .collect();
     // Two accounts per transfer, so no transfer touches another's.
     for n in 0..2 * transfers as u32 {
         let mut account = Account::empty();
         account.balance = 1_000_000 + n as u64;
         account.l1_owner_pkh = [n as u8; 32];
-        account.l2_auth_root = core::array::from_fn(|i| F::from_u32(i as u32 + n + 1));
+        if (n as usize) < signers.len() {
+            account.l2_auth_root = signers[n as usize].root();
+        }
         tree.set(&h, n * 7919 + 11, account);
     }
     let old_root = tree.root();
@@ -70,7 +83,7 @@ fn main() {
                 fee: 1,
                 nonce: 0,
             };
-            prepare(&mut tree, &h, &tx)
+            prepare(&mut tree, &h, &signers[n as usize], &tx)
         })
         .collect();
     let new_root = tree.root();

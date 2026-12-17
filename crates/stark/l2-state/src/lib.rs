@@ -20,6 +20,7 @@
 //! [`state::FEE_ACCOUNT`] and the note on parameters in [`wots`].
 
 pub mod hash;
+pub mod keytree;
 pub mod limbs;
 pub mod state;
 pub mod wots;

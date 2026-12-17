@@ -847,11 +847,9 @@ recipient's rises by the amount, the sender's counter steps by one and equals
 the nonce the transaction claims, and the digest is the hash of the fields all
 of that used.
 
-The last two regions are laid out and run honest permutations, but **their
-constraints are not written yet, so the circuit does not prove the transfer was
-authorised**. A prover who knows the state can currently move anyone's balance.
-The row layout is final so that adding them is an append; the numbers below are
-therefore the right row count and the wrong constraint count.
+The signature and key-path regions are constrained too, so the circuit proves
+the transfer was authorised and not only that its arithmetic was consistent.
+Section 18 covers what they prove and what they cost.
 
 ### Roots across a batch
 
@@ -872,10 +870,15 @@ transfers. The circuit says that ceiling is unreachable without recursion
 | Transfers | Trace rows | Blowup | Prove | Bytes a transfer | Transfers a block | Core-seconds a transfer |
 |---|---|---|---|---|---|---|
 | 1 | 1,024 | 5 | 0.21 s | 95,298 | 46 | 0.42 |
-| 32 | 32,768 | 5 | 11.0 s | 4,538 | 969 | 0.69 |
-| 99 | 65,536 | 5 | 18.9 s | 1,608 | 2,705 | 0.38 |
-| 198 | 131,072 | 2 | 7.9 s | 1,421 | 3,052 | 0.08 |
-| 396 | 262,144 | 1 | 16.7 s | 1,289 | **3,358** | 0.08 |
+| 32 | 32,768 | 5 | 11.3 s | 4,634 | 949 | 0.70 |
+| 99 | 65,536 | 5 | 21.1 s | 1,584 | 2,745 | 0.43 |
+| 198 | 131,072 | 2 | 6.9 s | 1,487 | 2,920 | 0.07 |
+| 396 | 262,144 | 1 | 18.5 s | 1,273 | **3,399** | 0.09 |
+
+The query count rises as the blowup falls, so that every row is at a
+comparable soundness level: 20 queries at blowup 5, 50 at 2, 100 at 1. Proving
+times on a two-core box vary about ten per cent run to run; the proof sizes do
+not.
 
 The per-transfer cost falls with the logarithm of the batch, as everywhere else
 here, but the batch cannot grow far enough for it to reach the data's 30 bytes.
@@ -896,9 +899,67 @@ there; it is behind recursion.
 Proving is cheap at that size: 0.08 core-seconds a transfer, so a
 block-filling batch is about 75 core-seconds, well inside one core.
 
+## 18. Authorisation, and what it cost
+
+The signature and the key path are constrained now, so the circuit proves the
+transfer was authorised and not only that the arithmetic was consistent. The
+chain of statements runs: the transaction digest is the hash of the fields the
+state transition used; 128 WOTS+ chains are walked from the positions that
+digest's own digits name; their ends fold into a one-time public key; that key
+sits at leaf `nonce` of a key tree; and that tree's root is the one in the
+sender's account leaf. The nonce has to equal the counter and the counter
+steps, so a key signs once -- a second transfer under the same key has no
+satisfying trace rather than a forgeable signature.
+
+Two things hold the digits down, and they are worth separating because they
+are usually run together. The element binding does the work for a fixed
+message: the fifteen digits of a digest element have to add back up to that
+element, so for a given transaction there is no freedom in the digits at all.
+A chain walked one step too far is caught there, even when the forger walks it
+forward himself so the public key never moves. The checksum is for the other
+case, the forger hunting a *different* transfer whose digest dominates this
+one's digit by digit; any such digest has a smaller checksum, and reaching a
+smaller checksum digit means walking a chain backwards.
+
+What is signed is the low thirty bits of each element, not the element.
+Mersenne31 is thirty-one bits and fifteen base-four digits reach thirty, so the
+circuit states how the two relate, which is the split from section 14 and the
+one place the aliasing pair has to be ruled out. The accumulator needs no range
+check of its own: fifteen digits of two bits at weights `4^slot` cannot exceed
+`2^30 - 1` whatever the prover puts in them.
+
+The signature region runs before the key path so that the public key the chains
+fold up to is the input the path's first row reads, one row later. Carrying it
+the other way round would cost eight columns on all 661 rows to move a digest
+across a boundary two adjacent rows already share.
+
+### What it cost
+
+Nothing that shows in the throughput:
+
+| | before | after |
+|---|---:|---:|
+| main trace columns | 368 | 376 |
+| preprocessed columns | 19 | 38 |
+| rows a transfer | 661 | 661 |
+| 396-transfer proof | 510,529 B | 504,217 B |
+| transfers a block | 3,358 | **3,399** |
+
+The 512 signature rows and the 20 key-path rows were already in the 661,
+running honest permutations with nothing said about them, so their trace area
+was already spent. Constraining them added eight carried columns, two witness
+columns inside rows the signature already had, and nineteen preprocessed
+markers. The per-transfer figures reported earlier were therefore not
+optimistic, and the headline -- about 3,400 transfers a block, 5.6 a second
+against L1's 1.4 -- stands with authorisation actually proved.
+
 ### What is still missing
 
-The signature and key-path constraints, which is authorisation. Also worth
-naming: nothing stops the recipient's balance exceeding MAX_MONEY, which the
-state implementation rejects, so that check belongs in the circuit before this
-is a complete transition rule.
+Nothing stops the recipient's balance exceeding MAX_MONEY, which the state
+implementation rejects. The range check bounds each new balance's low limb to
+thirty bits; the high limbs and the comparison against the supply are not there
+yet. The row budget anticipated it -- the 153 bits the comment in the circuit
+mentions are three low limbs of thirty and three high limbs of twenty-one --
+so it is an extension of the existing bit-a-row check rather than a new region.
+Until it lands, a batch could in principle prove a transition the state
+implementation would refuse.
