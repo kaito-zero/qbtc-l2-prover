@@ -8,7 +8,8 @@ use p3_uni_stark::{prove_with_preprocessed, setup_preprocessed, verify_with_prep
 use qbtc_l2_merkle_air::config::{Fri, config};
 use qbtc_l2_merkle_air::exit::{
     ACC, ACC_ROW, BIT, CUR, Exit, ExitAir, IDX, INPUTS, LAST_PATH_ROW, PATH_LEVELS, RECORD,
-    RECORD_ROW, ROWS_PER_EXIT, WIDTH_COLS, exit_digest, generate_trace, output,
+    RECORD_ROW, ROWS_PER_EXIT, WIDTH_COLS, exit_digest, generate_trace, generate_trace_with,
+    output,
 };
 use qbtc_l2_state::hash::{Digest, Hasher};
 use qbtc_l2_state::state::{Account, StateTree};
@@ -62,19 +63,76 @@ fn the_trace_digest_is_what_l1_would_compute() {
     assert_eq!(digest, exit_digest(&list));
 }
 
-/// The record commits to the index, the balance and the owner, and to nothing
-/// else: the counter and the auth root stay inside the circuit, which is what
-/// saves L1 forty bytes an exit.
+/// The record commits to the index, the balance, the counter and the owner,
+/// and to nothing else: the auth root stays inside the circuit.
 #[test]
-fn the_record_commits_to_what_l1_pays_out() {
+fn the_record_commits_to_what_l1_reads() {
     let (_, tree) = populated(&IDS);
     let list = exits(&tree, &IDS);
-    let elements = list[0].record_elements();
-    assert_eq!(elements.len(), 12, "index, two balance limbs, nine owner limbs");
-    assert_eq!(elements[0], F::from_u32(IDS[0]));
-    let leaf = list[0].account.to_elements();
-    assert_eq!(elements[1..3], leaf[..2], "the balance limbs");
-    assert_eq!(elements[3..], leaf[11..], "the owner limbs");
+    for exit in &list {
+        let elements = exit.record_elements();
+        assert_eq!(elements.len(), 13, "index, two balance limbs, counter, nine owner limbs");
+        assert_eq!(elements[0], F::from_u32(exit.index));
+        let leaf = exit.account.to_elements();
+        assert_eq!(elements[1..3], leaf[..2], "the balance limbs");
+        assert_eq!(elements[3], F::from_u32(exit.account.leaf_counter), "the counter");
+        assert_eq!(elements[4..], leaf[11..], "the owner limbs");
+    }
+}
+
+/// L1 cancels a stale request by the counter, so the digest has to bind it.
+#[test]
+fn the_digest_depends_on_the_counter() {
+    let (_, tree) = populated(&IDS);
+    let mut list = exits(&tree, &IDS);
+    let honest = exit_digest(&list);
+    list[0].account.leaf_counter += 1;
+    assert_ne!(honest, exit_digest(&list));
+}
+
+/// A prover claiming an older counter than the leaf holds, with everything
+/// else in the trace made consistent with that claim. Only the link between
+/// the record and the leaf stands in the way.
+#[test]
+fn a_record_cannot_claim_a_counter_the_leaf_does_not_hold() {
+    let (_, tree) = populated(&IDS);
+    let list = exits(&tree, &IDS);
+    let forge = |exit: &Exit| {
+        let mut r = exit.record_elements();
+        if exit.index == IDS[1] {
+            r[3] -= F::ONE;
+        }
+        r
+    };
+    let (trace, digest) = generate_trace_with(&list, forge);
+    let forged: Vec<Exit> = list
+        .iter()
+        .map(|e| {
+            let mut a = e.account.clone();
+            if e.index == IDS[1] {
+                a.leaf_counter -= 1;
+            }
+            Exit { index: e.index, account: a, siblings: e.siblings.clone() }
+        })
+        .collect();
+    assert_eq!(digest, exit_digest(&forged), "the forgery is the digest L1 would accept");
+    let mut public = tree.root().to_vec();
+    public.extend_from_slice(&digest);
+    let air = ExitAir::new(list.len());
+    let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &public));
+    assert!(result.is_err(), "a stale counter passed");
+}
+
+/// The same forgery left honest proves, so the test above fails for the
+/// counter and not for the way the trace was built.
+#[test]
+fn the_forging_hook_builds_honest_traces() {
+    let (_, tree) = populated(&IDS);
+    let list = exits(&tree, &IDS);
+    let (trace, digest) = generate_trace_with(&list, Exit::record_elements);
+    let mut public = tree.root().to_vec();
+    public.extend_from_slice(&digest);
+    check_constraints(&ExitAir::new(list.len()), &trace, &public);
 }
 
 /// Changing the claimed balance has to change the digest, or the record binds
@@ -158,7 +216,12 @@ fn a_corrupted_record_balance_is_rejected() {
 
 #[test]
 fn a_corrupted_record_owner_is_rejected() {
-    assert_rejected("record owner", INPUTS + 3, RECORD_ROW);
+    assert_rejected("record owner", INPUTS + 4, RECORD_ROW);
+}
+
+#[test]
+fn a_corrupted_record_counter_is_rejected() {
+    assert_rejected("record counter", INPUTS + 3, RECORD_ROW);
 }
 
 #[test]

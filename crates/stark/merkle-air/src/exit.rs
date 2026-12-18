@@ -13,9 +13,15 @@
 //! already reads from the payout output. Forty bytes an exit, against a proof
 //! share of about 122.
 //!
-//! Hashing the leaf here and committing `hash(index, balance, owner)` instead
-//! costs two compressions an exit and saves L1 those forty bytes. At a 4.43 MB
-//! usable block that is roughly 26,000 exits rather than 21,800.
+//! Hashing the leaf here and committing `hash(index, balance, counter, owner)`
+//! instead costs two compressions an exit and saves L1 the auth root. L1 still
+//! carries the id and the counter, eight bytes, so an exit is 41 + 8 + about
+//! 112 of proof, roughly 161 bytes, or about 27,000 a 4.43 MB block.
+//!
+//! The counter is in the record so that a live single exit request and a
+//! frozen batch use the same circuit: L1 needs the snapshot counter
+//! authenticated to know what a later batch has to advance past to cancel a
+//! stale request.
 //!
 //! ## Shape
 //!
@@ -23,7 +29,7 @@
 //!
 //! ```text
 //!   0  leaf, first compression
-//!   1  the exit record: index, balance and owner
+//!   1  the exit record: index, balance, counter and owner
 //!   2  leaf, second compression
 //!   3  path, level 0
 //!  ...
@@ -32,11 +38,11 @@
 //! ```
 //!
 //! The record sits between the leaf's two compressions so that everything it
-//! has to agree with is one row away. Its balance and the first five limbs of
-//! its owner come from the leaf's first block, which is the row before it; the
-//! last four limbs of the owner come from the leaf's last block, which is the
-//! row after. Put anywhere else it would need those thirteen elements carried
-//! in columns of their own.
+//! has to agree with is one row away. Its balance, counter and the first five
+//! limbs of its owner come from the leaf's first block, which is the row before
+//! it; the last four limbs of the owner come from the leaf's last block, which
+//! is the row after. Put anywhere else it would need those twelve elements
+//! carried in columns of their own.
 //!
 //! ## Why the row markers are preprocessed rather than periodic
 //!
@@ -81,6 +87,15 @@ const PKH_LIMBS: usize = LEAF_ELEMS - PKH_START;
 /// Limbs of the owner that live in the leaf's first block, and so in the
 /// record's.
 const PKH_IN_FIRST: usize = 2 * DIGEST - PKH_START;
+
+/// Where the leaf keeps its counter, after the two balance limbs.
+const COUNTER_IN_LEAF: usize = 2;
+
+/// The record's layout: index, two balance limbs, the counter, then the nine
+/// owner limbs. Thirteen elements, so still one compression.
+const REC_COUNTER: usize = 3;
+const REC_PKH: usize = 4;
+const RECORD_ELEMS: usize = REC_PKH + PKH_LIMBS;
 
 /// The digest climbing the path, and the leaf hash's intermediate before it.
 pub const CUR: usize = 0;
@@ -261,8 +276,8 @@ impl<AB: AirBuilder<F = F>> Air<AB> for ExitAir {
         // --- the record -------------------------------------------------------
         //
         // Stated from the leaf's first row, which is the row before it: the
-        // record's balance and the limbs of its owner that live in this block
-        // have to be the leaf's.
+        // record's balance, its counter and the limbs of its owner that live in
+        // this block have to be the leaf's.
         {
             let gate = mark.leaf_first.clone();
             for limb in 0..2 {
@@ -270,10 +285,14 @@ impl<AB: AirBuilder<F = F>> Air<AB> for ExitAir {
                     gate.clone() * (at(&next, INPUTS, 1 + limb) - at(&local, INPUTS, limb)),
                 );
             }
+            builder.assert_zero(
+                gate.clone()
+                    * (at(&next, INPUTS, REC_COUNTER) - at(&local, INPUTS, COUNTER_IN_LEAF)),
+            );
             for k in 0..PKH_IN_FIRST {
                 builder.assert_zero(
                     gate.clone()
-                        * (at(&next, INPUTS, 3 + k) - at(&local, INPUTS, PKH_START + k)),
+                        * (at(&next, INPUTS, REC_PKH + k) - at(&local, INPUTS, PKH_START + k)),
                 );
             }
         }
@@ -284,12 +303,13 @@ impl<AB: AirBuilder<F = F>> Air<AB> for ExitAir {
             for k in 0..PKH_LIMBS - PKH_IN_FIRST {
                 builder.assert_zero(
                     gate.clone()
-                        * (at(&local, INPUTS + DIGEST, k) - at(&next, INPUTS + DIGEST, k)),
+                        * (at(&local, INPUTS, REC_PKH + PKH_IN_FIRST + k)
+                            - at(&next, INPUTS + DIGEST, k)),
                 );
             }
             // The record's own padding.
-            for k in PKH_LIMBS - PKH_IN_FIRST..DIGEST {
-                builder.assert_zero(gate.clone() * at(&local, INPUTS + DIGEST, k));
+            for k in RECORD_ELEMS..WIDTH {
+                builder.assert_zero(gate.clone() * at(&local, INPUTS, k));
             }
             // The index the record claims is the one the path will consume.
             builder.assert_zero(gate * (at(&local, IDX, 0) - at(&local, INPUTS, 0)));
@@ -390,13 +410,22 @@ impl Exit {
         }
     }
 
-    /// The elements the record commits to: the index, the balance and the
-    /// owner. What L1 reads from the payout output, plus the id.
+    /// The elements the record commits to: the index, the balance, the
+    /// counter and the owner. What L1 reads from the payout output, plus the id
+    /// and the counter it carries beside it.
+    ///
+    /// The counter is there for live forcing. A single exit request has to tell
+    /// L1 which counter the account had at the snapshot, so that a later batch
+    /// advancing past it can cancel a stale or already spent request. With the
+    /// counter in the record, that request and a frozen batch prove through the
+    /// same circuit.
     pub fn record_elements(&self) -> Vec<F> {
         let leaf = self.account.to_elements();
         let mut out = vec![F::from_u32(self.index)];
         out.extend_from_slice(&leaf[..2]);
+        out.push(leaf[COUNTER_IN_LEAF]);
         out.extend_from_slice(&leaf[PKH_START..]);
+        debug_assert_eq!(out.len(), RECORD_ELEMS);
         out
     }
 }
@@ -420,6 +449,19 @@ pub fn exit_digest(exits: &[Exit]) -> Digest {
 ///
 /// If a path is not [`PATH_LEVELS`] deep.
 pub fn generate_trace(exits: &[Exit]) -> (RowMajorMatrix<F>, Digest) {
+    generate_trace_with(exits, Exit::record_elements)
+}
+
+/// [`generate_trace`] with the record supplied by the caller.
+///
+/// Only for tests: it builds a trace that is consistent everywhere except
+/// where a forged record meets the leaf, which is the one place the circuit
+/// has to catch it.
+#[doc(hidden)]
+pub fn generate_trace_with(
+    exits: &[Exit],
+    record_of: impl Fn(&Exit) -> Vec<F>,
+) -> (RowMajorMatrix<F>, Digest) {
     assert!(!exits.is_empty(), "no exits to prove");
     assert!(
         exits.iter().all(|e| e.siblings.len() == PATH_LEVELS),
@@ -433,7 +475,7 @@ pub fn generate_trace(exits: &[Exit]) -> (RowMajorMatrix<F>, Digest) {
     for (n, exit) in exits.iter().enumerate() {
         let base = n * ROWS_PER_EXIT;
         let leaf = exit.account.to_elements();
-        let record = exit.record_elements();
+        let record = record_of(exit);
         let mut cur = [F::ZERO; DIGEST_ELEMS];
         let mut written_record = [F::ZERO; DIGEST_ELEMS];
         let mut remaining = exit.index as u64;
@@ -514,6 +556,8 @@ mod tests {
         assert_eq!(ACC_ROW, 33);
         assert_eq!(PKH_LIMBS, 9);
         assert_eq!(PKH_IN_FIRST, 5);
+        assert_eq!(RECORD_ELEMS, 13);
+        assert!(RECORD_ELEMS <= WIDTH, "the record must stay one compression");
     }
 
     /// The point of the preprocessed trace: a batch no longer has to be a power

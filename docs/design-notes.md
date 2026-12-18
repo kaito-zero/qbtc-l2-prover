@@ -1029,6 +1029,33 @@ throughput 3,336 a block against 3,289: inside the noise. Across all three
 additions since the circuit proved only the state transition, the headline
 moved from 3,358 to 3,336.
 
+## 21. The counter goes into the exit record
+
+The record is now `hash(index, balance, counter, owner)`, at Jack's request,
+before the digest is frozen.
+
+The reason is live forcing. A single exit request on L1 has to carry the
+counter the account had at the snapshot, authenticated, so that L1 knows what
+value a later batch must advance past to cancel a request that has gone stale
+or whose funds were already spent. With the counter in the record, that N=1
+request and a frozen batch prove through the same circuit, rather than two
+circuits that differ by one field.
+
+The cost is small. The record grows from twelve elements to thirteen, still
+under sixteen and so still one compression; the exit stays thirty-four rows and
+a 65,536-row trace still holds 1,927 exits. The counter is the third element of
+the leaf's first block, one row above the record, so binding it is one more
+constraint on that row and no new column. On L1 an exit carries the id and the
+counter, eight bytes, so 41 + 8 + about 112 of proof is roughly 161 bytes, or
+about 27,000 exits a 4.43 MB block.
+
+The test that matters builds a forged trace in which the record claims a
+counter one lower than the leaf holds, with the permutation, the carried
+record, the fold and the published digest all recomputed to match the claim.
+The digest it produces is exactly what L1 would compute from the forged list,
+so nothing downstream can tell. The one constraint linking the record's
+counter to the leaf rejects it.
+
 ## What is still missing
 
 The batch-end credit of the fee total to an account, if the protocol decides
