@@ -1098,12 +1098,16 @@ of one coin and only one is mined, but either way the owners are paid to their
 own keys. A griefer can cost an aggregator a re-prove; they cannot redirect a
 payout.
 
-### Size
+### Storage: a bitmap paged on first claim
 
-Four bytes an account claimed, plus the database's per-key overhead. A million
-accounts is 4 MB of ids, against 128 MiB for a dense bitmap over the 2^30 id
-space from the first claim. A set rather than a bitmap, then, despite the name
-this item had.
+Jack's layout, and better than the sorted set this section first proposed. A
+flat bit per id over 2^30 is 128 MiB from the first claim; split into 4 KiB
+pages of 32,768 ids, each allocated on its first claim, the footprint follows
+the ids in use. Registration is sequential, so a million accounts touch 31
+pages, about 124 KiB, where a set would hold 4 MB of ids before any database
+overhead. The worst case stays bounded at 128 MiB. A page whose last claim a
+reorg undoes is freed, so what is stored depends only on which ids are claimed.
+The test `a_million_sequential_claims_take_thirty_one_pages` measures the 31.
 
 ### Open, for Jack
 

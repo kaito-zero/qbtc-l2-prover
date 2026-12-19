@@ -38,18 +38,44 @@
 //! without the overlap. A griefer can cost an aggregator a re-prove; they
 //! cannot redirect a payout.
 //!
-//! ## Size
+//! ## Storage: a bitmap paged on first claim
 //!
-//! Four bytes an account claimed, plus whatever the node's database adds per
-//! key. A million accounts is 4 MB of ids. A dense bitmap over the 2^30 id
-//! space would be 128 MiB from the first claim, so the set wins until most of
-//! the id space is in use, which a depth-30 tree with sequential registration
-//! will not reach.
+//! A flat bit per id over the 2^30 space would be 128 MiB from the first
+//! claim. Split into 4 KiB pages of 32,768 ids each and allocated only when an
+//! id in the page is first claimed, the active footprint follows the ids
+//! actually used. Registration is sequential, so a million accounts touch 31
+//! pages, about 124 KiB, and the worst case is still bounded at the same
+//! 128 MiB. A page whose last claim is undone by a reorg is freed, so the
+//! stored pages depend only on which ids are claimed and not on the history
+//! that got there.
+//!
+//! A sorted set of ids would be four bytes a claim plus per-key overhead, which
+//! loses to the pages by about thirty times for sequential ids and only wins
+//! when claims are scattered one or two per page.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 /// Bits in an account id: the depth of the state tree.
 pub const ID_BITS: u32 = 30;
+
+/// Ids a page covers: 4 KiB of bits.
+pub const PAGE_IDS: u32 = 4096 * 8;
+
+/// Pages over the whole id space, the bound on what can ever be allocated.
+pub const MAX_PAGES: u32 = (1 << ID_BITS) / PAGE_IDS;
+
+const WORDS: usize = (PAGE_IDS / 64) as usize;
+
+struct Page {
+    bits: Box<[u64; WORDS]>,
+    set: u32,
+}
+
+impl Page {
+    fn new() -> Self {
+        Self { bits: Box::new([0; WORDS]), set: 0 }
+    }
+}
 
 /// Why L1 refuses an exit batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,9 +95,14 @@ pub enum Reject {
 pub struct Undo(Vec<u32>);
 
 /// The accounts paid since the freeze.
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub struct Claims {
-    claimed: BTreeSet<u32>,
+    pages: BTreeMap<u32, Page>,
+}
+
+fn locate(id: u32) -> (u32, usize, u64) {
+    let offset = id % PAGE_IDS;
+    (id / PAGE_IDS, (offset / 64) as usize, 1u64 << (offset % 64))
 }
 
 /// The checks that need nothing but the batch: run them before any lookup.
@@ -109,22 +140,29 @@ impl Claims {
         Self::default()
     }
 
+    /// Ids claimed.
     pub fn len(&self) -> usize {
-        self.claimed.len()
+        self.pages.values().map(|p| p.set as usize).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.claimed.is_empty()
+        self.pages.is_empty()
+    }
+
+    /// Pages allocated, and so the storage in use, at 4 KiB each.
+    pub fn pages(&self) -> usize {
+        self.pages.len()
     }
 
     pub fn is_claimed(&self, id: u32) -> bool {
-        self.claimed.contains(&id)
+        let (page, word, mask) = locate(id);
+        self.pages.get(&page).is_some_and(|p| p.bits[word] & mask != 0)
     }
 
     /// The full validity check for a batch against what has been paid.
     pub fn check(&self, ids: &[u32]) -> Result<(), Reject> {
         check_shape(ids)?;
-        match ids.iter().find(|id| self.claimed.contains(id)) {
+        match ids.iter().find(|&&id| self.is_claimed(id)) {
             Some(&id) => Err(Reject::AlreadyClaimed(id)),
             None => Ok(()),
         }
@@ -133,7 +171,12 @@ impl Claims {
     /// Mark a valid batch paid, as connecting its block does.
     pub fn connect(&mut self, ids: &[u32]) -> Result<Undo, Reject> {
         self.check(ids)?;
-        self.claimed.extend(ids.iter().copied());
+        for &id in ids {
+            let (page, word, mask) = locate(id);
+            let p = self.pages.entry(page).or_insert_with(Page::new);
+            p.bits[word] |= mask;
+            p.set += 1;
+        }
         Ok(Undo(ids.to_vec()))
     }
 
@@ -142,8 +185,14 @@ impl Claims {
     /// present.
     pub fn disconnect(&mut self, undo: Undo) {
         for id in undo.0 {
-            let removed = self.claimed.remove(&id);
-            debug_assert!(removed, "undo for an id that was not claimed");
+            let (page, word, mask) = locate(id);
+            let p = self.pages.get_mut(&page).expect("undo for a page never allocated");
+            debug_assert!(p.bits[word] & mask != 0, "undo for an id that was not claimed");
+            p.bits[word] &= !mask;
+            p.set -= 1;
+            if p.set == 0 {
+                self.pages.remove(&page);
+            }
         }
     }
 }
@@ -206,6 +255,46 @@ mod tests {
         assert_eq!(c.connect(&[2, 7, 11]), Err(Reject::AlreadyClaimed(7)));
         assert!(!c.is_claimed(2));
         assert!(!c.is_claimed(11));
+    }
+
+    /// Sequential registration keeps the footprint to the pages the ids span.
+    #[test]
+    fn a_million_sequential_claims_take_thirty_one_pages() {
+        let mut c = Claims::new();
+        let ids: Vec<u32> = (0..1_000_000).collect();
+        for chunk in ids.chunks(1_927) {
+            c.connect(chunk).unwrap();
+        }
+        assert_eq!(c.len(), 1_000_000);
+        assert_eq!(c.pages(), 31, "ceil(1,000,000 / 32,768)");
+        assert_eq!(MAX_PAGES, 32_768, "the worst case, 128 MiB");
+    }
+
+    /// Ids on both sides of a page edge land in different pages and both stick.
+    #[test]
+    fn page_edges_are_exact() {
+        let mut c = Claims::new();
+        let edge = PAGE_IDS;
+        c.connect(&[edge - 1, edge, (1 << ID_BITS) - 1]).unwrap();
+        assert_eq!(c.pages(), 3);
+        for id in [edge - 1, edge, (1 << ID_BITS) - 1] {
+            assert!(c.is_claimed(id), "{id}");
+        }
+        for id in [edge - 2, edge + 1, 0] {
+            assert!(!c.is_claimed(id), "{id}");
+        }
+    }
+
+    /// A reorg that undoes a page's only claims frees the page, so storage
+    /// depends on what is claimed and not on how it got there.
+    #[test]
+    fn a_reorg_frees_a_page_it_emptied() {
+        let mut c = Claims::new();
+        c.connect(&[1]).unwrap();
+        let far = c.connect(&[5 * PAGE_IDS + 3]).unwrap();
+        assert_eq!(c.pages(), 2);
+        c.disconnect(far);
+        assert_eq!(c.pages(), 1);
     }
 
     #[test]
