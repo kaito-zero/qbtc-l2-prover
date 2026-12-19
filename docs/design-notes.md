@@ -1056,9 +1056,69 @@ The digest it produces is exactly what L1 would compute from the forged list,
 so nothing downstream can tell. The one constraint linking the record's
 counter to the leaf rejects it.
 
+## 22. Paying each account once after the freeze
+
+`crates/stark/l2-state/src/claims.rs` is a reference for the L1 rule, with
+tests, so the rule exists in code before it is written in the node.
+
+### Scope
+
+Only the frozen exodus needs it. While batches are still being proven, a live
+forced exit is settled or cancelled by the counter (section 21). After the
+freeze no counter moves again, the root is fixed for good, and "this account
+has been paid" becomes a permanent fact L1 has to keep.
+
+### The rule
+
+An exit batch is valid only if its account ids are strictly increasing, every
+id is below 2^30, and none has been claimed before. Connecting the block marks
+the ids claimed; disconnecting it in a reorg unmarks them, the same way block
+undo data restores spent coins.
+
+Strictly increasing rules out a repeat inside a batch, and it turns both the
+check against the claimed set and the mempool conflict test into a merge of two
+sorted lists. The circuit does not need to enforce the order: L1 reads the list
+natively and recomputes the digest over it in that order.
+
+### The range check is not optional
+
+Inside the circuit the index is safe. The path consumes it one boolean bit per
+level and it has to reach zero by the fold row, so it is a unique value below
+2^30. But the list L1 reads carries a u32, and a u32 at or above the Mersenne31
+modulus becomes the same field element as a small one: 5 and 2^31 + 4 are the
+same leaf. A claimed set keyed by the raw u32 would see two accounts where the
+proof sees one, and pay the second. The test
+`an_id_that_wraps_in_the_field_is_refused` shows the alias and the refusal.
+
+### Racing aggregators steal nothing
+
+Anyone can prove a batch for any accounts, since the record binds each payout
+to the owner's public key hash. Two overlapping batches conflict like two spends
+of one coin and only one is mined, but either way the owners are paid to their
+own keys. A griefer can cost an aggregator a re-prove; they cannot redirect a
+payout.
+
+### Size
+
+Four bytes an account claimed, plus the database's per-key overhead. A million
+accounts is 4 MB of ids, against 128 MiB for a dense bitmap over the 2^30 id
+space from the first claim. A set rather than a bitmap, then, despite the name
+this item had.
+
+### Open, for Jack
+
+1. A live request still pending at the freeze. If L1 pays a live request when
+   it is filed rather than when a batch settles it, the account's leaf under
+   the final root still holds the balance, and the exodus would pay it again.
+   Either live requests pay only through a batch, or the ids of paid but
+   unsettled requests go into the claimed set at the freeze.
+2. Zero-balance exits. Harmless but they spend a claim and block space; L1
+   could refuse a record whose balance is zero.
+3. The fee account, id 0. Whether it can exit, and to whose key.
+
 ## What is still missing
 
 The batch-end credit of the fee total to an account, if the protocol decides
-it lives on L2. Jack's escape hatch, whose exit circuit exists but whose
-account-id bitmap against double claims does not. And recursion, which section
+it lives on L2. The three open points in section 22 on paying each account
+once after the freeze. And recursion, which section
 17 made the quantified case for.

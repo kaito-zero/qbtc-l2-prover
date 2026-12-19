@@ -19,6 +19,7 @@
 //! What is assumed rather than specified is marked in place: see
 //! [`state::FEE_ACCOUNT`] and the note on parameters in [`wots`].
 
+pub mod claims;
 pub mod hash;
 pub mod keytree;
 pub mod limbs;
