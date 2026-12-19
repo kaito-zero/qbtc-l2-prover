@@ -273,7 +273,17 @@ pub const PERM: usize = RECIPIENT_BORROW + 1;
 pub const INPUTS: usize = PERM;
 
 /// Total columns.
-pub const WIDTH_COLS: usize = PERM + perm::COLUMNS;
+/// Whether this row's slot holds a real transfer. Constant across a slot,
+/// and once a slot is empty every later one is.
+///
+/// The preprocessed trace lays out every slot a height can hold, so that its
+/// commitment depends on the height alone and L1 can keep one per height. A
+/// batch smaller than that fills the rest with a dummy transfer on a tree of
+/// its own, and this column cuts those slots off from the batch's root and
+/// fee total.
+pub const LIVE: usize = PERM + perm::COLUMNS;
+
+pub const WIDTH_COLS: usize = LIVE + 1;
 
 /// The digest this row's permutation produced.
 pub const fn output() -> usize {
@@ -327,7 +337,7 @@ const fn range_offset(k: usize) -> usize {
 pub const RANGE_BITS: usize = range_offset(RANGED.len());
 
 /// Where the signature's markers start among the preprocessed columns.
-const SIG_MARKS: usize = 16 + RANGED.len();
+const SIG_MARKS: usize = 15 + RANGED.len();
 
 /// Where the key path's start.
 const KEY_MARKS: usize = SIG_MARKS + 8 + DIGEST;
@@ -338,24 +348,42 @@ pub const PREPROCESSED_COLS: usize = KEY_MARKS + 3;
 /// Proves a batch of transfers.
 #[derive(Clone, Copy, Debug)]
 pub struct TransferAir {
-    transfers: usize,
+    height: usize,
 }
 
 impl TransferAir {
+    /// The AIR for a batch of `transfers`, at the smallest height that holds
+    /// them.
+    ///
     /// # Panics
     ///
     /// If `transfers` is zero.
     pub fn new(transfers: usize) -> Self {
         assert!(transfers > 0, "no transfers to prove");
-        Self { transfers }
+        Self::with_height((transfers * ROWS_PER_TRANSFER).next_power_of_two())
     }
 
-    pub const fn transfers(&self) -> usize {
-        self.transfers
+    /// The AIR for a trace of `height` rows, holding up to
+    /// [`batch_filling`](Self::batch_filling) transfers. This is all a
+    /// verifier needs: the circuit, and so its preprocessed commitment, depends
+    /// on the height and nothing else.
+    ///
+    /// # Panics
+    ///
+    /// If `height` is not a power of two or holds no transfer.
+    pub fn with_height(height: usize) -> Self {
+        assert!(height.is_power_of_two(), "the height is not a power of two");
+        assert!(height >= ROWS_PER_TRANSFER, "the height holds no transfer");
+        Self { height }
     }
 
-    pub fn height(&self) -> usize {
-        (self.transfers * ROWS_PER_TRANSFER).next_power_of_two()
+    pub const fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Transfers the height has room for, live or not.
+    pub const fn slots(&self) -> usize {
+        Self::batch_filling(self.height)
     }
 
     /// The largest batch that fills a trace of `height` rows.
@@ -396,9 +424,6 @@ struct Marks<E> {
     transfer_last: E,
     /// The row where each range-checked value's bits have all arrived.
     limb_end: Vec<E>,
-    /// The last transfer's last row, where the batch reaches the public new
-    /// root.
-    final_root: E,
 
     // --- the signature ---
     /// A chain's step row.
@@ -450,7 +475,6 @@ impl<E: Clone> Marks<E> {
             sender_region: values[13].clone(),
             transfer_last: values[14].clone(),
             limb_end: values[15..15 + RANGED.len()].to_vec(),
-            final_root: values[15 + RANGED.len()].clone(),
             sig_step: values[SIG_MARKS].clone(),
             sig_last_step: values[SIG_MARKS + 1].clone(),
             sig_fold: values[SIG_MARKS + 2].clone(),
@@ -516,6 +540,7 @@ impl BaseAir<F> for TransferAir {
             .chain(SIB..SIB + DIGEST)
             .chain([BIT, IDX])
             .chain(INPUTS..INPUTS + WIDTH)
+            .chain([LIVE])
             .collect()
     }
 
@@ -540,10 +565,10 @@ impl BaseAir<F> for TransferAir {
                 .expect("a range bit belongs to some value");
             F::from_u64(1 << (n - range_offset(k)))
         };
-        let transfer_of = |row: usize| row / ROWS_PER_TRANSFER;
-        for row in 0..self.transfers * ROWS_PER_TRANSFER {
+        let slots = self.slots();
+        for row in 0..slots * ROWS_PER_TRANSFER {
             let cells = &mut values[row * PREPROCESSED_COLS..(row + 1) * PREPROCESSED_COLS];
-            let r = region(row, self.transfers);
+            let r = region(row, slots);
             cells[0] = F::from_bool(r == Region::Digest);
             if let Region::Update { sender, offset } = r {
                 cells[1] = F::from_bool(offset < 2);
@@ -566,10 +591,6 @@ impl BaseAir<F> for TransferAir {
                 let last = SENDER_BASE + range_offset(k + 1) - 1;
                 cells[15 + k] = F::from_bool(within == last);
             }
-            cells[15 + RANGED.len()] = F::from_bool(
-                transfer_of(row) + 1 == self.transfers
-                    && matches!(r, Region::Update { sender: false, offset: NEW_LAST }),
-            );
             if let Region::Signature { offset } = r {
                 let (chain, step) = (offset / ROWS_PER_CHAIN, offset % ROWS_PER_CHAIN);
                 let slot = chain % SLOTS_PER_ELEMENT;
@@ -632,6 +653,8 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
         builder.assert_bool(bit.clone());
         let rbit: AB::Expr = local[RBIT].into();
         builder.assert_bool(rbit.clone());
+        let live: AB::Expr = local[LIVE].into();
+        builder.assert_bool(live.clone());
 
         // The three update markers partition an update's sixty-four rows, so
         // their sum is the region itself.
@@ -784,16 +807,13 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
         // join in between.
         for i in 0..DIGEST {
             builder.assert_zero(
-                mark.sender_old_last.clone() * (out(&local, i) - at(&local, ROOT, i)),
+                mark.sender_old_last.clone() * live.clone() * (out(&local, i) - at(&local, ROOT, i)),
             );
             builder.assert_zero(
                 mark.sender_new_last.clone() * (out(&local, i) - at(&local, MID_ROOT, i)),
             );
             builder.assert_zero(
                 mark.recipient_old_last.clone() * (out(&local, i) - at(&local, MID_ROOT, i)),
-            );
-            builder.assert_zero(
-                mark.final_root.clone() * (out(&local, i) - new_root[i].clone()),
             );
         }
 
@@ -979,12 +999,6 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
             );
         }
 
-        // What the batch publishes is the running total at its end.
-        for i in 0..LIMBS {
-            builder.assert_zero(
-                mark.final_root.clone() * (at(&local, FEES_NEW, i) - total_fees[i].clone()),
-            );
-        }
 
         // --- the supply ----------------------------------------------------------
         //
@@ -1063,14 +1077,13 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
             new_path * (at(&local, IDX, 0) - bit.clone() - at(&next, IDX, 0) - at(&next, IDX, 0)),
         );
 
-        // The root advances once a transfer has finished with both accounts.
+        // The root advances once a transfer has finished with both accounts,
+        // and only if the transfer is live.
+        let advance_root = mark.recipient_new_last.clone() * live.clone();
         for i in 0..DIGEST {
+            t.assert_zero(advance_root.clone() * (at(&next, ROOT, i) - out(&local, i)));
             t.assert_zero(
-                mark.recipient_new_last.clone() * (at(&next, ROOT, i) - out(&local, i)),
-            );
-            t.assert_zero(
-                (AB::Expr::ONE - mark.recipient_new_last.clone())
-                    * (at(&next, ROOT, i) - at(&local, ROOT, i)),
+                (AB::Expr::ONE - advance_root.clone()) * (at(&next, ROOT, i) - at(&local, ROOT, i)),
             );
         }
 
@@ -1168,15 +1181,21 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
 
         // The fee total enters each transfer holding what the ones before it
         // took, and advances at the boundary.
+        // An empty slot takes nothing.
+        let advance_fees = mark.transfer_last.clone() * live.clone();
         for i in 0..LIMBS {
             t.assert_zero(
-                (AB::Expr::ONE - mark.transfer_last.clone())
-                    * (at(&next, FEES, i) - at(&local, FEES, i)),
+                (AB::Expr::ONE - advance_fees.clone()) * (at(&next, FEES, i) - at(&local, FEES, i)),
             );
-            t.assert_zero(
-                mark.transfer_last.clone() * (at(&next, FEES, i) - at(&local, FEES_NEW, i)),
-            );
+            t.assert_zero(advance_fees.clone() * (at(&next, FEES, i) - at(&local, FEES_NEW, i)));
         }
+
+        // A slot is live or not as a whole, and the live ones come first.
+        let next_live: AB::Expr = next[LIVE].into();
+        t.assert_zero(
+            (AB::Expr::ONE - mark.transfer_last.clone()) * (next_live.clone() - live.clone()),
+        );
+        t.assert_zero(mark.transfer_last.clone() * next_live * (AB::Expr::ONE - live.clone()));
 
         // Everything about the transfer holds for the length of it.
         let within_transfer = AB::Expr::ONE - mark.transfer_last.clone();
@@ -1194,8 +1213,22 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
             .fold(AB::Expr::ZERO, |acc, m| acc + m.clone());
         t.assert_zero(at(&next, RACC, 0) - (AB::Expr::ONE - closing) * accumulated);
 
+        // The batch's ends. Root and fee total are held through the empty slots
+        // and the padding, so the last row has what the last live transfer
+        // reached, whichever slot that was.
+        {
+            let mut last = builder.when_last_row();
+            for i in 0..DIGEST {
+                last.assert_zero(at(&local, ROOT, i) - new_root[i].clone());
+            }
+            for i in 0..LIMBS {
+                last.assert_zero(at(&local, FEES, i) - total_fees[i].clone());
+            }
+        }
+
         let mut first = builder.when_first_row();
         first.assert_zero(at(&local, RACC, 0));
+        first.assert_one(at(&local, LIVE, 0));
         for i in 0..LIMBS {
             first.assert_zero(at(&local, FEES, i));
         }
@@ -1311,7 +1344,43 @@ fn limb(value: u64, index: usize) -> u64 {
 /// If a path is not [`PATH_LEVELS`] deep.
 pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
     assert!(!batch.is_empty(), "no transfers to prove");
-    let height = (batch.len() * ROWS_PER_TRANSFER).next_power_of_two();
+    generate_trace_at(batch, TransferAir::new(batch.len()).height())
+}
+
+/// The dummy that fills a slot no transfer uses: one account paying another
+/// nothing, on a tree of its own, signed by a key that exists only for it.
+///
+/// It has to be a transfer the circuit accepts in every respect except where
+/// it would touch the batch, because the only thing an empty slot switches off
+/// is the link to the batch's root and fee total. Built once.
+pub fn dummy() -> &'static Witness {
+    static DUMMY: std::sync::OnceLock<Witness> = std::sync::OnceLock::new();
+    DUMMY.get_or_init(|| {
+        let h = Hasher::new();
+        let signer = Signer::new(&h, qbtc_l2_state::wots::Wots::W4, [F::ONE; DIGEST_ELEMS], 1);
+        let mut tree = StateTree::new(&h, PATH_LEVELS as u32);
+        let mut sender = Account::empty();
+        sender.l2_auth_root = signer.root();
+        tree.set(&h, 1, sender);
+        let tx = Transfer { sender_id: 1, recipient_id: 2, amount: 0, fee: 0, nonce: 0 };
+        prepare(&mut tree, &h, &signer, &tx)
+    })
+}
+
+/// [`generate_trace`] at a chosen height, which can be larger than the batch
+/// needs: an operator with the memory for it can prove at any height L1 keeps
+/// a commitment for.
+///
+/// # Panics
+///
+/// If the batch is empty or does not fit.
+pub fn generate_trace_at(batch: &[Witness], height: usize) -> RowMajorMatrix<F> {
+    assert!(!batch.is_empty(), "no transfers to prove");
+    let air = TransferAir::with_height(height);
+    let slots = air.slots();
+    assert!(batch.len() <= slots, "{} transfers do not fit in {height} rows", batch.len());
+    let live = batch.len();
+    let witness = |n: usize| if n < live { &batch[n] } else { dummy() };
     let mut values = vec![F::ZERO; height * WIDTH_COLS];
     let h = Hasher::new();
 
@@ -1334,12 +1403,12 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
 
     for row in 0..height {
         let start = row * WIDTH_COLS;
-        let r = region(row, batch.len());
+        let r = region(row, slots);
         let transfer = row / ROWS_PER_TRANSFER;
 
         // At the start of a transfer, lay out everything it carries.
         if r != Region::Padding && row % ROWS_PER_TRANSFER == 0 {
-            let w = &batch[transfer];
+            let w = witness(transfer);
             let total = w.tx.amount + w.tx.fee;
             carried = vec![F::ZERO; CARRIED_END];
             let digest = w.tx.digest(&h);
@@ -1388,6 +1457,7 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
                 cells[FEES + i] = F::from_u64(limb(fees, i));
             }
             cells[ROOT..ROOT + DIGEST].copy_from_slice(&root);
+            cells[LIVE] = F::from_bool(r != Region::Padding && transfer < live);
             cells[OLD..OLD + DIGEST].copy_from_slice(&side_value[0]);
             cells[NEW..NEW + DIGEST].copy_from_slice(&side_value[1]);
         }
@@ -1414,7 +1484,7 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
 
         let state = match r {
             Region::Digest => {
-                let w = &batch[transfer];
+                let w = witness(transfer);
                 let mut state = [F::ZERO; WIDTH];
                 let elements = w.tx.to_elements();
                 state[..elements.len()].copy_from_slice(&elements);
@@ -1425,7 +1495,7 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
                 state
             }
             Region::Update { sender, offset } => {
-                let w = &batch[transfer];
+                let w = witness(transfer);
                 let accounts = if sender {
                     [w.sender_before, w.sender_after]
                 } else {
@@ -1500,7 +1570,7 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
                 state
             }
             Region::Signature { offset } => {
-                let w = &batch[transfer];
+                let w = witness(transfer);
                 let (chain, step) = (offset / ROWS_PER_CHAIN, offset % ROWS_PER_CHAIN);
                 let digit = w.digits[chain] as usize;
                 if offset == 0 {
@@ -1548,7 +1618,7 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
                 }
             }
             Region::KeyPath { level } => {
-                let w = &batch[transfer];
+                let w = witness(transfer);
                 if level == 0 {
                     key_acc = w.signature_public_key;
                 }
@@ -1585,12 +1655,12 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
                     }
                 } else {
                     key_acc = produced;
-                    chain_value = batch[transfer]
+                    chain_value = witness(transfer)
                         .signature
                         .get(chain + 1)
                         .copied()
                         .unwrap_or([F::ZERO; DIGEST]);
-                    let digit = batch[transfer].digits[chain] as usize;
+                    let digit = witness(transfer).digits[chain] as usize;
                     let slot = chain % SLOTS_PER_ELEMENT;
                     let element = chain / SLOTS_PER_ELEMENT;
                     if slot < DIGITS_PER_ELEMENT {
@@ -1610,10 +1680,12 @@ pub fn generate_trace(batch: &[Witness]) -> RowMajorMatrix<F> {
         }
         side_value[which] = produced;
         if let Region::Update { sender: false, offset: NEW_LAST } = r {
-            root = produced;
+            if transfer < live {
+                root = produced;
+            }
         }
 
-        if (row + 1) % ROWS_PER_TRANSFER == 0 && transfer < batch.len() {
+        if (row + 1) % ROWS_PER_TRANSFER == 0 && transfer < live {
             fees += batch[transfer].tx.fee;
         }
 

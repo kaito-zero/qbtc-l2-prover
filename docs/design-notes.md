@@ -1120,6 +1120,68 @@ The test `a_million_sequential_claims_take_thirty_one_pages` measures the 31.
    could refuse a record whose balance is zero.
 3. The fee account, id 0. Whether it can exit, and to whose key.
 
+## 23. One verifying key per trace height
+
+Jack's plan is for the L1 verifier to hold preprocessed commitments for a range
+of power-of-two heights rather than only 2^18, so an operator with more memory
+can prove larger batches before recursion. That needed a change first.
+
+### The commitment depended on the batch size, not just the height
+
+The transfer circuit's preprocessed trace laid out row markers for exactly the
+transfers in the batch: rows past the last one were zero, and one column marked
+the row where the last transfer reached the public new root. So two and three
+transfers, which share a 2,048-row trace, had different preprocessed traces and
+different verifying keys. A table keyed by height alone would have needed an
+entry for every batch size each height can hold.
+
+### Now every slot is laid out
+
+The preprocessed trace marks every slot the height has room for,
+`height / 661` of them, so its commitment is a function of the height and
+nothing else. A batch smaller than that fills the rest with a dummy: one
+account paying another nothing, on a tree of its own, signed by a key that
+exists only for it. A main-trace column, `LIVE`, says which slots are real.
+It is boolean, constant across a slot, the live slots come first, and the
+first slot is live.
+
+The dummy is a transfer the circuit accepts in every respect. The only thing a
+dead slot switches off is its contact with the batch: the sender's old path no
+longer has to start from the batch's root, the root does not advance at the
+end of the recipient's update, and the fee total does not advance at the end
+of the slot. Each of those is one existing constraint multiplied by `LIVE`,
+degree three against the circuit's four.
+
+The column marking the last transfer's root row is gone. Root and fee total are
+held through dead slots and padding anyway, so the last row of the trace holds
+what the last live transfer reached, and the public new root and fee total are
+checked there.
+
+### What it costs
+
+Nothing measurable. The dummy rows replace padding rows that were committed
+anyway, and building the dummy is one transfer done once. At 16 transfers in
+16,384 rows the proof went from 140,514 to 137,154 bytes, one preprocessed
+column fewer, and proving time stayed within noise (4.78 against 4.87 s).
+
+### Tests
+
+`tests/heights.rs`. The preprocessed traces for two and three transfers at
+2,048 rows are identical, and so are their verifying keys, while 2,048 and
+4,096 differ. A batch with an empty slot proves against a verifier built from
+the height alone. A batch of two proves at 8,192 rows, twelve slots, as an
+operator with more memory would. And the empty slots cannot be abused: making
+the dummy slot live is refused because it does not start from the batch's root,
+a slot cannot change halfway, and a batch with no live slot is refused.
+
+### For L1
+
+The verifier needs, per accepted height, the preprocessed commitment and
+nothing else; `TransferAir::with_height(h)` is the whole circuit description.
+Which heights to accept is a policy choice. Each one costs L1 a stored
+commitment, and the largest bounds the memory an operator can spend on a
+batch.
+
 ## What is still missing
 
 The batch-end credit of the fee total to an account, if the protocol decides
