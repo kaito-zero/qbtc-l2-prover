@@ -53,8 +53,17 @@
 //! can be chosen to fill the trace. 65,536 rows holds 1,927 exits at
 //! thirty-four rows each rather than 1,024 at a sixty-four row period.
 //!
-//! The cost is a second committed trace, seven columns against the main trace's
-//! 326, so each query opens a few percent more.
+//! The cost is a second committed trace, six columns against the main trace's
+//! 327, so each query opens a few percent more.
+//!
+//! ## One verifying key per height
+//!
+//! The markers cover every slot the height holds, not only the exits in the
+//! batch, so the preprocessed commitment depends on the height alone and L1
+//! keeps one per height it accepts. Slots past the batch hold a dummy exit on
+//! a tree of its own, and the `LIVE` column cuts them off: their path need not
+//! reach the state root, and their record is not folded into the digest. The
+//! digest is held through them and the padding, and checked on the last row.
 
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::PrimeCharacteristicRing;
@@ -119,7 +128,17 @@ pub const PERM: usize = IDX + 1;
 pub const INPUTS: usize = PERM;
 
 /// Total columns.
-pub const WIDTH_COLS: usize = PERM + perm::COLUMNS;
+/// Whether this row's slot holds a real exit. Constant across a slot, and once
+/// a slot is empty every later one is.
+///
+/// The preprocessed trace lays out every slot a height can hold, so its
+/// commitment depends on the height alone and L1 can keep one per height. A
+/// batch smaller than that fills the rest with a dummy exit on a tree of its
+/// own, and this column cuts those slots off from the state root and the batch
+/// digest.
+pub const LIVE: usize = PERM + perm::COLUMNS;
+
+pub const WIDTH_COLS: usize = LIVE + 1;
 
 /// The digest this row's permutation produced.
 pub const fn output() -> usize {
@@ -127,34 +146,49 @@ pub const fn output() -> usize {
 }
 
 /// Preprocessed columns, in the order [`Marks::read`] expects.
-pub const PREPROCESSED_COLS: usize = 7;
+pub const PREPROCESSED_COLS: usize = 6;
 
 /// Proves a batch of forced exits.
 ///
-/// The batch size is fixed at construction because the preprocessed trace has
-/// to be as tall as the main one.
+/// The circuit depends on the trace height and nothing else, so a verifier
+/// built from the height checks a batch of any size that fits it.
 #[derive(Clone, Copy, Debug)]
 pub struct ExitAir {
-    exits: usize,
+    height: usize,
 }
 
 impl ExitAir {
+    /// The AIR for `exits` exits, at the smallest height that holds them.
+    ///
     /// # Panics
     ///
-    /// If `exits` is zero, or if the rows it needs do not fit a power of two
-    /// the caller can prove over.
+    /// If `exits` is zero.
     pub fn new(exits: usize) -> Self {
         assert!(exits > 0, "no exits to prove");
-        Self { exits }
+        Self::with_height((exits * ROWS_PER_EXIT).next_power_of_two())
     }
 
-    pub const fn exits(&self) -> usize {
-        self.exits
+    /// The AIR for a trace of `height` rows, holding up to
+    /// [`batch_filling`](Self::batch_filling) exits. This is all a verifier
+    /// needs.
+    ///
+    /// # Panics
+    ///
+    /// If `height` is not a power of two or holds no exit.
+    pub fn with_height(height: usize) -> Self {
+        assert!(height.is_power_of_two(), "the height is not a power of two");
+        assert!(height >= ROWS_PER_EXIT, "the height holds no exit");
+        Self { height }
     }
 
-    /// Rows the trace must have: the work, rounded up to a power of two.
-    pub fn height(&self) -> usize {
-        (self.exits * ROWS_PER_EXIT).next_power_of_two()
+    /// Rows the trace has.
+    pub const fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Exits the height has room for, live or not.
+    pub const fn slots(&self) -> usize {
+        Self::batch_filling(self.height)
     }
 
     /// The largest batch that fits a trace of `height` rows with nothing
@@ -165,7 +199,7 @@ impl ExitAir {
 }
 
 /// Which kind of row this is. Every marker is zero on the padding rows past the
-/// last exit, so nothing but the permutation is asked of them.
+/// last slot, so nothing but the permutation is asked of them.
 struct Marks<E> {
     leaf_first: E,
     record: E,
@@ -173,8 +207,6 @@ struct Marks<E> {
     path: E,
     path_last: E,
     acc: E,
-    /// The fold row of the last real exit, where the batch digest is complete.
-    final_acc: E,
 }
 
 impl<E: Clone> Marks<E> {
@@ -186,7 +218,6 @@ impl<E: Clone> Marks<E> {
             path: values[3].clone(),
             path_last: values[4].clone(),
             acc: values[5].clone(),
-            final_acc: values[6].clone(),
         }
     }
 }
@@ -200,6 +231,7 @@ impl BaseAir<F> for ExitAir {
         (CUR..CUR + 3 * DIGEST)
             .chain(core::iter::once(IDX))
             .chain(INPUTS..INPUTS + WIDTH)
+            .chain(core::iter::once(LIVE))
             .collect()
     }
 
@@ -208,10 +240,9 @@ impl BaseAir<F> for ExitAir {
     }
 
     fn preprocessed_trace(&self) -> Option<RowMajorMatrix<F>> {
-        let height = self.height();
-        let last_real = (self.exits - 1) * ROWS_PER_EXIT + ACC_ROW;
+        let height = self.height;
         let mut values = vec![F::ZERO; height * PREPROCESSED_COLS];
-        for row in 0..self.exits * ROWS_PER_EXIT {
+        for row in 0..self.slots() * ROWS_PER_EXIT {
             let within = row % ROWS_PER_EXIT;
             let cells = &mut values[row * PREPROCESSED_COLS..(row + 1) * PREPROCESSED_COLS];
             cells[0] = F::from_bool(within == LEAF_FIRST_ROW);
@@ -220,7 +251,6 @@ impl BaseAir<F> for ExitAir {
             cells[3] = F::from_bool((FIRST_PATH_ROW..=LAST_PATH_ROW).contains(&within));
             cells[4] = F::from_bool(within == LAST_PATH_ROW);
             cells[5] = F::from_bool(within == ACC_ROW);
-            cells[6] = F::from_bool(row == last_real);
         }
         Some(RowMajorMatrix::new(values, PREPROCESSED_COLS))
     }
@@ -325,8 +355,13 @@ impl<AB: AirBuilder<F = F>> Air<AB> for ExitAir {
             );
             builder.assert_zero(mark.path.clone() * bit.clone() * (right - cur));
         }
+        // Only a live slot's path has to reach the state root.
+        let live: AB::Expr = local[LIVE].into();
+        builder.assert_bool(live.clone());
         for i in 0..DIGEST {
-            builder.assert_zero(mark.path_last.clone() * (out(&local, i) - root[i].clone()));
+            builder.assert_zero(
+                mark.path_last.clone() * live.clone() * (out(&local, i) - root[i].clone()),
+            );
         }
 
         // --- the fold ---------------------------------------------------------
@@ -337,7 +372,6 @@ impl<AB: AirBuilder<F = F>> Air<AB> for ExitAir {
             builder.assert_zero(
                 mark.acc.clone() * (at(&local, INPUTS + DIGEST, i) - at(&local, RECORD, i)),
             );
-            builder.assert_zero(mark.final_acc.clone() * (out(&local, i) - digest[i].clone()));
         }
 
         // --- what carries between rows -----------------------------------------
@@ -365,14 +399,19 @@ impl<AB: AirBuilder<F = F>> Air<AB> for ExitAir {
             );
         }
 
-        // The batch digest stands still except on a fold row.
+        // The batch digest stands still except on a live slot's fold row.
+        let fold = mark.acc.clone() * live.clone();
         for i in 0..DIGEST {
-            t.assert_zero(mark.acc.clone() * (at(&next, ACC, i) - out(&local, i)));
+            t.assert_zero(fold.clone() * (at(&next, ACC, i) - out(&local, i)));
             t.assert_zero(
-                (AB::Expr::ONE - mark.acc.clone())
-                    * (at(&next, ACC, i) - at(&local, ACC, i)),
+                (AB::Expr::ONE - fold.clone()) * (at(&next, ACC, i) - at(&local, ACC, i)),
             );
         }
+
+        // A slot is live or not as a whole, and the live ones come first.
+        let next_live: AB::Expr = next[LIVE].into();
+        t.assert_zero((AB::Expr::ONE - mark.acc.clone()) * (next_live.clone() - live.clone()));
+        t.assert_zero(mark.acc.clone() * next_live * (AB::Expr::ONE - live.clone()));
 
         // The index reaches the path through the leaf's second row, and the
         // path consumes it a bit at a time.
@@ -387,10 +426,20 @@ impl<AB: AirBuilder<F = F>> Air<AB> for ExitAir {
         // By the fold row every bit has been accounted for.
         builder.assert_zero(mark.acc.clone() * at(&local, IDX, 0));
 
+        // The digest is held through empty slots and padding, so the last row
+        // has what the last live exit folded in.
+        {
+            let mut last = builder.when_last_row();
+            for i in 0..DIGEST {
+                last.assert_zero(at(&local, ACC, i) - digest[i].clone());
+            }
+        }
+
         let mut first = builder.when_first_row();
         for i in 0..DIGEST {
             first.assert_zero(at(&local, ACC, i));
         }
+        first.assert_one(at(&local, LIVE, 0));
     }
 }
 
@@ -449,7 +498,30 @@ pub fn exit_digest(exits: &[Exit]) -> Digest {
 ///
 /// If a path is not [`PATH_LEVELS`] deep.
 pub fn generate_trace(exits: &[Exit]) -> (RowMajorMatrix<F>, Digest) {
-    generate_trace_with(exits, Exit::record_elements)
+    assert!(!exits.is_empty(), "no exits to prove");
+    let height = ExitAir::new(exits.len()).height();
+    build(exits, Exit::record_elements, height)
+}
+
+/// [`generate_trace`] at a chosen height, which can be larger than the batch
+/// needs.
+///
+/// # Panics
+///
+/// If the batch is empty or does not fit.
+pub fn generate_trace_at(exits: &[Exit], height: usize) -> (RowMajorMatrix<F>, Digest) {
+    build(exits, Exit::record_elements, height)
+}
+
+/// The exit that fills a slot no exit uses: an empty account on a tree of its
+/// own. Built once.
+pub fn dummy() -> &'static Exit {
+    static DUMMY: std::sync::OnceLock<Exit> = std::sync::OnceLock::new();
+    DUMMY.get_or_init(|| {
+        let h = Hasher::new();
+        let tree = StateTree::new(&h, PATH_LEVELS as u32);
+        Exit::read(&tree, 0)
+    })
 }
 
 /// [`generate_trace`] with the record supplied by the caller.
@@ -463,19 +535,32 @@ pub fn generate_trace_with(
     record_of: impl Fn(&Exit) -> Vec<F>,
 ) -> (RowMajorMatrix<F>, Digest) {
     assert!(!exits.is_empty(), "no exits to prove");
+    let height = ExitAir::new(exits.len()).height();
+    build(exits, record_of, height)
+}
+
+fn build(
+    exits: &[Exit],
+    record_of: impl Fn(&Exit) -> Vec<F>,
+    height: usize,
+) -> (RowMajorMatrix<F>, Digest) {
+    assert!(!exits.is_empty(), "no exits to prove");
+    let slots = ExitAir::with_height(height).slots();
+    assert!(exits.len() <= slots, "{} exits do not fit in {height} rows", exits.len());
     assert!(
         exits.iter().all(|e| e.siblings.len() == PATH_LEVELS),
         "a path is not {PATH_LEVELS} deep"
     );
 
-    let height = (exits.len() * ROWS_PER_EXIT).next_power_of_two();
     let mut values = vec![F::ZERO; height * WIDTH_COLS];
     let mut acc = [F::ZERO; DIGEST_ELEMS];
 
-    for (n, exit) in exits.iter().enumerate() {
+    for n in 0..slots {
+        let live = n < exits.len();
+        let exit = if live { &exits[n] } else { dummy() };
         let base = n * ROWS_PER_EXIT;
         let leaf = exit.account.to_elements();
-        let record = record_of(exit);
+        let record = if live { record_of(exit) } else { exit.record_elements() };
         let mut cur = [F::ZERO; DIGEST_ELEMS];
         let mut written_record = [F::ZERO; DIGEST_ELEMS];
         let mut remaining = exit.index as u64;
@@ -488,6 +573,7 @@ pub fn generate_trace_with(
                 cells[CUR..CUR + DIGEST].copy_from_slice(&cur);
                 cells[RECORD..RECORD + DIGEST].copy_from_slice(&written_record);
                 cells[ACC..ACC + DIGEST].copy_from_slice(&acc);
+                cells[LIVE] = F::from_bool(live);
                 if within >= RECORD_ROW {
                     cells[IDX] = F::from_u64(remaining);
                 }
@@ -521,7 +607,8 @@ pub fn generate_trace_with(
             let produced = perm::fill(cells, PERM, state);
             match within {
                 RECORD_ROW => written_record = produced,
-                ACC_ROW => acc = produced,
+                ACC_ROW if live => acc = produced,
+                ACC_ROW => {}
                 LAST_PATH_ROW => {}
                 _ => cur = produced,
             }
@@ -535,7 +622,7 @@ pub fn generate_trace_with(
 
     // The padding rows past the last exit carry the batch digest forward and
     // run an honest permutation of zeros, which every marker there ignores.
-    for row in exits.len() * ROWS_PER_EXIT..height {
+    for row in slots * ROWS_PER_EXIT..height {
         let start = row * WIDTH_COLS;
         let cells = &mut values[start..start + WIDTH_COLS];
         cells[ACC..ACC + DIGEST].copy_from_slice(&acc);

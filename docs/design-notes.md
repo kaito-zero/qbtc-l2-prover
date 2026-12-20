@@ -1191,9 +1191,32 @@ Which heights to accept is a policy choice. Each one costs L1 a stored
 commitment, and the largest bounds the memory an operator can spend on a
 batch.
 
+## 24. The exit circuit, one verifying key per height
+
+The same change as section 23, applied to the exit circuit. Its preprocessed
+trace marked rows for exactly the exits in the batch, plus a marker on the
+last exit's fold row where the digest was complete, so 2 and 3 exits at 128
+rows had different verifying keys.
+
+Now the markers cover every slot the height holds (height / 34), and a
+smaller batch fills the rest with a dummy: an empty account read from an empty
+tree of its own. A main-trace `LIVE` column cuts those slots off. A dead
+slot's path does not have to reach the state root, and its record is not
+folded into the batch digest; both are one existing constraint multiplied by
+`LIVE`, degree three. The final-fold marker is gone: the digest is held
+through dead slots and padding and checked on the last row. `LIVE` is
+boolean, constant across a slot, live slots come first, and the first slot is
+live.
+
+`tests/exit_heights.rs` checks that 2 and 3 exits give the same preprocessed
+trace and verifying key at 128 rows while 128 and 256 differ; that the digest
+on the last row is L1's digest over the live exits only; that a batch with an
+empty slot proves against `ExitAir::with_height(128)`; that a batch of two
+fits at 1,024 rows, thirty slots; and that the dummy slot cannot be switched
+live, a slot cannot change halfway, and a batch cannot be all dummies.
+
 ## What is still missing
 
 The batch-end credit of the fee total to an account, if the protocol decides
-it lives on L2. The exit circuit's preprocessed trace still depends on the
-number of exits, the problem section 23 fixed for transfers. And recursion, which section
+it lives on L2. And recursion, which section
 17 made the quantified case for.
