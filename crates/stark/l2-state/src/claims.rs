@@ -15,7 +15,8 @@
 //! ## The rule
 //!
 //! An exit batch is valid only if its account ids are strictly increasing,
-//! every id is below 2^30, and none has been claimed before. Connecting the
+//! every id is below 2^30, no exit pays zero, and none has been claimed
+//! before. Connecting the
 //! block marks the ids claimed; disconnecting it in a reorg unmarks them.
 //!
 //! Strictly increasing does two jobs at once. It rules out a duplicate inside
@@ -28,6 +29,13 @@
 //! modulus becomes the same field element as a small one: 5 and 2^31 + 4 are
 //! the same leaf. Keyed by the raw u32, the claimed set would see two accounts
 //! where the proof sees one, and the second would be paid again.
+//!
+//! A zero payout is refused because the dust limit on L1 is relay policy, not
+//! consensus: every output a block creates goes into the node's unspent set,
+//! in memory and on disk, so zero-value exits would let anyone fill both.
+//!
+//! The fee account, id 0, is not special. It is set to the operator's key at
+//! rollup genesis and exits like any other account.
 //!
 //! ## Why a race between aggregators steals nothing
 //!
@@ -88,6 +96,8 @@ pub enum Reject {
     NotIncreasing { at: usize },
     /// An id that an earlier batch already paid.
     AlreadyClaimed(u32),
+    /// An exit that pays nothing.
+    ZeroBalance(u32),
 }
 
 /// What a connected batch added, kept for a reorg.
@@ -166,6 +176,24 @@ impl Claims {
             Some(&id) => Err(Reject::AlreadyClaimed(id)),
             None => Ok(()),
         }
+    }
+
+    /// The full check on a batch as L1 reads it: each exit's id and the
+    /// balance its record pays.
+    pub fn check_exits(&self, exits: &[(u32, u64)]) -> Result<(), Reject> {
+        let ids: Vec<u32> = exits.iter().map(|&(id, _)| id).collect();
+        check_shape(&ids)?;
+        if let Some(&(id, _)) = exits.iter().find(|&&(_, balance)| balance == 0) {
+            return Err(Reject::ZeroBalance(id));
+        }
+        self.check(&ids)
+    }
+
+    /// [`connect`](Self::connect) for a batch as L1 reads it.
+    pub fn connect_exits(&mut self, exits: &[(u32, u64)]) -> Result<Undo, Reject> {
+        self.check_exits(exits)?;
+        let ids: Vec<u32> = exits.iter().map(|&(id, _)| id).collect();
+        self.connect(&ids)
     }
 
     /// Mark a valid batch paid, as connecting its block does.
@@ -295,6 +323,24 @@ mod tests {
         assert_eq!(c.pages(), 2);
         c.disconnect(far);
         assert_eq!(c.pages(), 1);
+    }
+
+    #[test]
+    fn a_zero_payout_is_refused() {
+        let mut c = Claims::new();
+        assert_eq!(c.check_exits(&[(3, 10), (8, 0)]), Err(Reject::ZeroBalance(8)));
+        assert_eq!(c.connect_exits(&[(3, 10), (8, 0)]), Err(Reject::ZeroBalance(8)));
+        assert!(c.is_empty(), "a refused batch marks nothing");
+        c.connect_exits(&[(3, 10), (8, 1)]).unwrap();
+        assert_eq!(c.len(), 2);
+    }
+
+    /// The fee account exits like any other, once.
+    #[test]
+    fn the_fee_account_is_not_special() {
+        let mut c = Claims::new();
+        c.connect_exits(&[(0, 500), (1, 7)]).unwrap();
+        assert_eq!(c.check_exits(&[(0, 500)]), Err(Reject::AlreadyClaimed(0)));
     }
 
     #[test]

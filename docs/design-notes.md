@@ -1109,16 +1109,25 @@ overhead. The worst case stays bounded at 128 MiB. A page whose last claim a
 reorg undoes is freed, so what is stored depends only on which ids are claimed.
 The test `a_million_sequential_claims_take_thirty_one_pages` measures the 31.
 
-### Open, for Jack
+### Settled with Jack
 
-1. A live request still pending at the freeze. If L1 pays a live request when
-   it is filed rather than when a batch settles it, the account's leaf under
-   the final root still holds the balance, and the exodus would pay it again.
-   Either live requests pay only through a batch, or the ids of paid but
-   unsettled requests go into the claimed set at the freeze.
-2. Zero-balance exits. Harmless but they spend a claim and block space; L1
-   could refuse a record whose balance is zero.
-3. The fee account, id 0. Whether it can exit, and to whose key.
+1. A live request still pending at the freeze. Live requests only pay through
+   a batch: filing on L1 starts the forcing timer and nothing more. Paying on
+   filing would let a user spend on L2 and then file against the prior root
+   before the batch lands, and would break the invariant that the L1 pool
+   balance equals the committed L2 root. A request no batch answered stays in
+   the final root and is paid once, in the exodus, through the bitmap.
+2. Zero-balance exits are refused. The dust limit in QBTC's utxo.rs is relay
+   policy, not consensus, so every output a block creates lands in the node's
+   unspent set in memory and in its UTXO table on disk; zero-value exits would
+   let anyone spam both. `Claims::check_exits` refuses them.
+3. The fee account, id 0, exits after a freeze like any other account, to
+   leaf 0's key hash, if its balance is above zero. Leaf 0 is set at rollup
+   genesis, and in the genesis data availability, from a configured operator
+   key hash and auth root; `rollup_genesis` refuses an all-zero key hash,
+   since L1 checks that a spend's public key hashes to the output's key hash
+   and nothing hashes to zeros. The verifier and the bitmap have no special
+   case for id 0, and the L1 pool can drain to zero.
 
 ## 23. One verifying key per trace height
 
@@ -1185,6 +1194,6 @@ batch.
 ## What is still missing
 
 The batch-end credit of the fee total to an account, if the protocol decides
-it lives on L2. The three open points in section 22 on paying each account
-once after the freeze. And recursion, which section
+it lives on L2. The exit circuit's preprocessed trace still depends on the
+number of exits, the problem section 23 fixed for transfers. And recursion, which section
 17 made the quantified case for.

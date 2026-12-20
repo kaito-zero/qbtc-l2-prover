@@ -224,6 +224,39 @@ pub enum Invalid {
 /// yet written on either side.
 pub const FEE_ACCOUNT: u32 = 0;
 
+/// Why a rollup genesis is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenesisError {
+    /// The operator's L1 key hash is all zeros. L1 checks that a spend's
+    /// public key hashes to the output's key hash, and nothing hashes to
+    /// zeros, so fees exited to that account could never be spent.
+    ZeroOwner,
+}
+
+/// The state at rollup genesis: an empty tree with the fee account set to the
+/// configured operator. The same leaf goes into the genesis data availability,
+/// so the escape hatch can rebuild it from L1 alone.
+///
+/// Leaf 0 is otherwise an ordinary account. After a freeze it exits like any
+/// other, to this key hash, if its balance is above zero; the verifier and the
+/// claimed-id bitmap have no special case for it.
+pub fn rollup_genesis(
+    h: &Hasher,
+    depth: u32,
+    operator_pkh: [u8; 32],
+    operator_auth_root: Digest,
+) -> Result<StateTree, GenesisError> {
+    if operator_pkh == [0u8; 32] {
+        return Err(GenesisError::ZeroOwner);
+    }
+    let mut tree = StateTree::new(h, depth);
+    let mut fee = Account::empty();
+    fee.l1_owner_pkh = operator_pkh;
+    fee.l2_auth_root = operator_auth_root;
+    tree.set(h, FEE_ACCOUNT, fee);
+    Ok(tree)
+}
+
 /// Apply a batch and return the fees it accrued, which is what the circuit
 /// publishes.
 ///
@@ -474,5 +507,23 @@ mod tests {
         let mut tree = funded(&h, 8);
         let tx = Transfer { sender_id: 1, recipient_id: 1, amount: 1, fee: 0, nonce: 0 };
         assert_eq!(apply_transfer(&h, &mut tree, &tx, 20), Err(Invalid::SelfTransfer));
+    }
+
+    #[test]
+    fn genesis_sets_the_fee_account_to_the_operator() {
+        let h = Hasher::new();
+        let root = [F::from_u32(9); DIGEST_ELEMS];
+        let tree = rollup_genesis(&h, 30, [3u8; 32], root).unwrap();
+        let fee = tree.account(FEE_ACCOUNT);
+        assert_eq!(fee.l1_owner_pkh, [3u8; 32]);
+        assert_eq!(fee.l2_auth_root, root);
+        assert_eq!(fee.balance, 0);
+    }
+
+    #[test]
+    fn genesis_refuses_an_all_zero_owner() {
+        let h = Hasher::new();
+        let root = [F::from_u32(9); DIGEST_ELEMS];
+        assert_eq!(rollup_genesis(&h, 30, [0u8; 32], root).err(), Some(GenesisError::ZeroOwner));
     }
 }
