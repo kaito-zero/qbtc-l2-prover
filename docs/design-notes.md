@@ -1215,12 +1215,16 @@ empty slot proves against `ExitAir::with_height(128)`; that a batch of two
 fits at 1,024 rows, thirty slots; and that the dummy slot cannot be switched
 live, a slot cannot change halfway, and a batch cannot be all dummies.
 
-## 25. L1 integration (draft for review)
+## 25. L1 integration (second draft)
 
-A proposal for how the L2 sits inside QBTC consensus, written against the
-quantum-btc tree at c0ac03e before any consensus code is touched. Jack asked
-for this as section 23; 23 and 24 were already taken by the verifying-key
-work, so it is 25. Everything here is open for review.
+A proposal for how the L2 sits inside QBTC consensus, written before any
+consensus code is touched. Jack asked for this as section 23; 23 and 24 were
+already taken by the verifying-key work, so it is 25.
+
+The first draft was read against a private tree at c0ac03e that had fallen
+behind. This one is checked against the public `Q-Jack-core/quantum-btc` at
+b4e2f17, and carries Jack's review of the first. What he settled is in 25.9;
+what this draft adds and he has not seen is in 25.10.
 
 ### 25.1 What the L1 code fixes
 
@@ -1246,7 +1250,17 @@ From the quantum-btc source and Jack's notes:
 - `QuantumMempool` has no RBF and rejects a second spend of an outpoint.
 - `MempoolTxResponse` verifies ML-DSA on every input without UTXO context,
   bans the peer on failure, and passes `crypto_pre_verified: true`, which
-  seeds `verified_tx_cache` by TXID.
+  seeds `verified_tx_cache` by WTXID (`calculate_witness_hash`).
+- `sendrawtransaction` has its own gate in `src/rpc/bitcoind.rs`:
+  `decode_raw_tx_bytes` and `broadcast_verified_tx` enforce
+  `MAX_WALLET_TX_BYTES`, `is_well_formed`, `DUST_LIMIT` on every output and
+  ML-DSA pre-verification. The gossip path has no dust rule.
+- The mempool and compact blocks identify a transaction by TXID. The mempool
+  keeps the first witness it saw for one, and a compact block is rebuilt from
+  that copy, so a different witness gives a block that fails its
+  `commit_merkle_root` check and is dropped.
+- `ReconcileMempool` and `get_txs_for_mining` look at outpoints only. Any
+  other reason a transaction stops being valid is invisible to them.
 - `MAX_TEMPLATE_BLOCK_BYTES` 4.5 MB, GetData batching stops at 1.8 MB,
   `MIN_RELAY_FEE_RATE` 5 sats/WU, `MAX_BLOCK_WEIGHT` 32,000,000.
 
@@ -1276,8 +1290,15 @@ branch is dead for sentinels on every node, upgraded or not. Upgraded nodes
 also reject, as a consensus rule from activation, any transaction that
 creates a sentinel output with a different `recovery_delay`, or with
 `recovery` absent, and they route every sentinel input to L2 validation
-before the ML-DSA and recovery paths are consulted. `u64::MAX` is not used
-because `height + u64::MAX` wraps.
+before the ML-DSA and recovery paths are consulted. The public tree adds the
+three terms with `saturating_add`, so `u64::MAX` would be safe there too, but
+2^62 is safe under plain addition as well and does not depend on it.
+
+Only outputs the L2 rules created count. The live pool outpoint and the open
+tickets are listed in `L2Meta`; a sentinel output made before activation, or
+by a transaction that is not a valid QL2 one, is in neither list. From
+activation creating one is a consensus error, and spending an unlisted one is
+too.
 
 ### 25.3 One envelope for every L2 transaction
 
@@ -1294,7 +1315,23 @@ when it starts with `QL2`. Because `process_block` already tolerates extra
 witnesses, the kinds that spend no sentinel (deposit and forcing tickets) are
 valid in blocks for nodes that have not upgraded; the kinds that spend the
 pool are not, which makes L2 activation a hard fork at a fixed height, as
-`CONSENSUS_HARDFORK_V2_HEIGHT` was.
+`CONSENSUS_HARDFORK_V2_HEIGHT` was. The new rules on FORCE below only narrow
+what is valid, so they do not change that.
+
+The envelope is committed in the TXID. The TXID leaves witnesses out, so
+without a rule the envelope is the one part of an L2 transaction nobody
+signs. A relay could swap a FORCE proof for another valid one, or for bytes
+that fail, under the same TXID, and the nodes that saw the swapped copy first
+would hold it in the mempool and fail to rebuild the compact block carrying
+the real one. So the sentinel output each kind creates includes
+
+    env = SHA256(envelope.signature length | envelope.signature |
+                 envelope.public_key)
+
+in its commitment. ML-DSA on the ordinary inputs then covers the envelope
+too, and a copy with a different envelope is refused by one hash before any
+proof is verified. It is not circular, because no proof depends on that
+output's commitment.
 
 The kinds:
 
@@ -1302,9 +1339,9 @@ The kinds:
 |---|---|---|---|
 | GENESIS | operator UTXOs | the first pool output | leaf 0's pkh and auth root |
 | DEPOSIT | user UTXOs | one ticket | the ticket's commitment preimage |
-| FORCE | user UTXOs | one ticket | account id, refund pkh |
+| FORCE | a UTXO of the account's owner, then any | one ticket | N=1 ExitAir proof, root, exit record, refund pkh |
 | BATCH | pool, then tickets | new pool, payouts | proofs, public values, swept-ticket list, DA |
-| EXODUS | pool | new pool, payouts | ExitAir proof, sorted exit records |
+| EXODUS | pool | new pool unless it is empty, payouts | ExitAir proof, sorted exit records |
 | REFUND | one ticket | an ordinary output | preimage; the ticket witness is ML-DSA of the refund key |
 
 ### 25.4 Pool and tickets
@@ -1313,7 +1350,7 @@ There is one live pool output per L2 instance, and only BATCH and, after a
 freeze, EXODUS spend it, always as input 0, always re-creating it as output 0.
 Its value is the L2's custody, and its `recovery_hash` commits to
 
-    SHA256("pool" | new_root | batch_no | frozen flag)
+    SHA256("pool" | new_root | batch_no | frozen flag | env)
 
 which puts the committed root in the TXID. Consecutive batches can spend each
 other's pool output inside one block; `blind_box.rs` DAG ordering and the
@@ -1324,20 +1361,110 @@ the mempool, and a sequencer could censor a forcing request by keeping the
 pool output pinned. Instead a user spends their own UTXOs into a ticket:
 
 - DEPOSIT ticket, value v, commitment `SHA256("deposit" | account id or new
-  | l1_owner_pkh | l2_auth_root | refund_pkh | expiry_height)`. A batch that
-  sweeps it reveals the preimage, adds v to the pool, and credits v to the
-  account in the proven state transition.
+  | l1_owner_pkh | l2_auth_root | refund_pkh | expiry_height | env)`. A batch
+  that sweeps it reveals the preimage, adds v to the pool, and credits v to
+  the account in the proven state transition.
 - FORCE ticket, value FORCE_BOND, commitment `SHA256("force" | account id |
-  refund_pkh)`. Filing starts the forcing timer and pays nothing: live
-  requests pay only through a batch. A batch clears it by either paying the
-  account's exit (a live N=1 exit whose record counter matches the leaf) or
-  showing the counter has moved past the snapshot, and returns the bond.
-  If a FORCE ticket is still unswept FORCE_WINDOW blocks after it was mined,
-  the L2 is frozen at its last committed root.
+  snapshot counter | refund_pkh | env)`. Filing starts the forcing timer and
+  pays nothing: live requests pay only through a batch.
 - REFUND: a DEPOSIT ticket unswept after `expiry_height`, or any ticket
   unswept when the L2 freezes, can be spent by the refund key. The ticket's
   witness is an ML-DSA signature by a key hashing to `refund_pkh`, and the
   envelope reveals the preimage.
+
+#### Admitting a FORCE ticket
+
+The first draft let anyone file against any
+account id, with nothing proven. Jack found what that allows: forcing a
+stranger out of the L2 for the cost of a bond that comes back, or naming an
+account that was never allocated, whose counter can never move and whose zero
+balance can never be paid, and so freezing the L2 for free. FORCE therefore
+carries an ExitAir proof for the one account, and L1 accepts it only if
+
+1. the L2 is not frozen, and the proof verifies at an accepted height with
+   exactly one exit;
+2. its root is the committed root, or was the committed root at the end of one
+   of the last ROOT_WINDOW = 288 blocks;
+3. the proven balance is above zero;
+4. input 0 spends an output whose `public_key_hash` is the leaf's
+   `l1_owner_pkh`, and does so through the primary path: the witness key
+   itself must hash to it. A recovery spend of such an output does not count,
+   because it shows the recovery key and not the owner's;
+5. the account has no open FORCE ticket.
+
+The proven counter becomes the ticket's snapshot counter. The payout address
+is the leaf's owner, which no transition can change, so L1 already holds
+everything it needs to pay the exit later.
+
+Block-end roots are used so that a sequencer cannot flush the window by
+chaining batches inside a block. An older root is safe to accept because a
+balance only falls when the counter moves: an account still at the snapshot
+counter holds at least the proven balance.
+
+#### Clearing a FORCE ticket
+
+A batch does one of two things.
+
+- It pays. The leaf is at the snapshot counter; the batch debits its whole
+  balance, pays that to the owner, returns the bond to `refund_pkh`, and
+  steps the leaf's counter by one. The step is needed because older roots
+  remain usable: without it, an account that had just been paid could file
+  again from a root where it still had a balance, and that ticket could
+  neither be paid nor shown stale. An account that has used its last one-time
+  key can still be forced out; the step only takes its counter one past the
+  end of its key tree, where it could not sign anyway.
+- It shows the counter has passed the snapshot, with an ExitAir record of the
+  account under one of the roots the batch proves. The bond is then forfeited
+  to the batch. This record is evidence and pays nothing, so the zero-balance
+  refusal of section 22 must not be applied to it: an account that spent
+  everything after the snapshot has a balance of zero.
+
+An honest user can lose a bond in one way. A sequencer that has been sitting
+on a signed transfer can include it once the ticket is filed, which moves the
+counter. There can be only one such transfer, since the next needs the next
+counter, so it costs one bond and the second filing holds.
+
+If a FORCE ticket is still unswept FORCE_WINDOW blocks after it was mined, the
+L2 is frozen at its last committed root.
+
+#### Value
+
+Fees leave through the pool, as Jack proposed, instead of being
+credited to leaf 0:
+
+    pool_out = pool_in + swept deposits - live exits - total_fees
+
+so the pool always equals the sum of the L2 balances, a batch of transfers
+needs no extra segment, and the fees can pay the miner. Leaf 0 stays an
+ordinary account.
+
+#### Payouts have to be tied to the proof
+
+Crediting leaf 0 named the receiver
+of the fees inside the state. Releasing them on L1 does not: `total_fees`,
+and any forfeited bonds, go to whichever outputs the batch transaction
+happens to have. The proofs and the DA are public once the batch is relayed,
+so a miner could take them, build the same batch with its own address, and
+collect the fees. An operator signature on the transaction does not stop
+that, because the copy is a different transaction. So every segment proof in
+a batch takes nine more public values, the limbs of
+
+    payouts = SHA256("payouts" | bincode(outputs[1..]))
+
+No constraint reads them. The transcript absorbs every public value, so a
+proof made for one set of payouts does not verify for another. Output 0 is
+left out because the rules fix its value and commitment already, and the
+inputs are left out so that a batch need not be proven again when a reorg
+changes the pool outpoint. `tests/payout.rs` proves an exit with the extra
+values and checks that a different hash is refused. EXODUS does not need it:
+its payouts are fixed by the exit records.
+
+#### An empty pool
+
+The first pool output holds zero, and a live L2 whose
+accounts have all left does too; BATCH re-creates it regardless, since the
+next batch has to spend something. EXODUS leaves output 0 out when it pays
+the last of the pool, and `L2Meta` then has no pool outpoint.
 
 After a freeze no batch is valid. EXODUS spends the pool and pays each record
 to its key hash, under the rules of section 22: ids strictly increasing and
@@ -1349,11 +1476,29 @@ tickets are paid here, once, through the bitmap.
 
 `MempoolTxResponse` must not pre-verify an L2 transaction: its sentinel
 inputs have empty witnesses, and pre-verification would fail and ban an
-honest peer. A transaction whose last witness starts with `QL2` goes to the
+honest peer. `broadcast_verified_tx` needs the same branch, or
+`sendrawtransaction` would refuse every L2 transaction at `is_well_formed`;
+the branch also has to skip `DUST_LIMIT` for the outputs the L2 rules
+dictate, because a pool at zero or an exit of a few satoshis is not the
+sender's choice. A transaction whose last witness starts with `QL2` goes to the
 UTXO actor with `crypto_pre_verified: false`. The actor verifies the ML-DSA
 witnesses of its ordinary inputs itself, with UTXO context, and only then the
-STARK proofs, and inserts the TXID into `verified_tx_cache` only after both
-pass. A sentinel input never consults the cache.
+STARK proofs, and inserts the WTXID into `verified_tx_cache` only after both
+pass.
+
+A cache hit covers signatures and proofs, which depend on the transaction
+alone. It never covers what depends on the chain, and `process_block` runs
+these checks for every transaction, hit or not: the rules on sentinel
+outputs, the old root against the committed one, the root window, open
+tickets, claimed ids, the freeze.
+
+The mempool needs the same distinction. An L2 transaction can go stale with
+all its outpoints unspent: a FORCE whose root has left the window, a second
+FORCE for one account, a DEPOSIT past its expiry, anything filed before a
+freeze. `ReconcileMempool` would keep them and `get_txs_for_mining` would
+pack them, and the miner's own block would be refused. So reconciliation
+reruns the chain-dependent checks on each new tip, and the template admits
+one open FORCE per account.
 
 Peer banning stays for malformed envelopes (bad magic, unknown kind,
 log_height outside the table, undecodable proof). A batch that fails only
@@ -1365,8 +1510,12 @@ competing batch can cause, is dropped without a ban.
 L2 state lives in `UtxoActor` beside the UTXO set:
 
 - `L2Meta`: committed root, batch number, pool outpoint, frozen height if
-  any, open FORCE tickets with their deadlines. Small; cloned with the
-  snapshot.
+  any, open FORCE tickets (account id, snapshot counter, owner, deadline),
+  and the root window. Small; cloned with the snapshot.
+- The root window stores a root only when it changes, with the height of the
+  last block it closed. A root is accepted while that height is within
+  ROOT_WINDOW of the tip, which is the same rule as one entry per block and
+  costs nothing while the L2 is idle.
 - The claimed-id bitmap: 4 KiB pages held as `Arc<Page>` in a map, so
   `GetSnapshot` copies pointers, not pages, and a write uses
   `Arc::make_mut`, copying only the page it touches.
@@ -1374,10 +1523,11 @@ L2 state lives in `UtxoActor` beside the UTXO set:
   of every page the block changed (or their absence, for pages it created).
 
 `DisconnectBlock` applies the block's `L2Undo` alongside the UTXO undo, before
-txs are resurrected into the mempool. RocksDB keys `L2M` (meta), `L2P` + page
-index (4,096 bytes each, dirty pages only) and `L2U` + block hash go in the
+txs are resurrected into the mempool. RocksDB keys `L2M_` (meta), `L2P_` +
+page index (4,096 bytes each, dirty pages only) and `L2U_` + big-endian height
++ block hash, the layout `UNDO_` uses, go in the
 same `WriteBatch` as the UTXO changes, and `rollback_chain` deletes and
-restores them in the same loop. `--rescan` wipes `L2M`, `L2P` and `L2U` with
+restores them in the same loop. `--rescan` wipes `L2M_`, `L2P_` and `L2U_` with
 `UTXO_`, and replays from the activation height with witnesses loaded,
 because every L2 rule reads the envelope.
 
@@ -1394,39 +1544,60 @@ extrapolation (not measured):
 | 20 | 1,586 | about 67 GB | about 6 min |
 | 21 | 3,172 | about 134 GB | about 13 min |
 
-Proposed tables: ExitAir `6..=16` (1 to 1,927 exits), TransferAir `10..=20`
+Agreed tables: ExitAir `6..=16` (1 to 1,927 exits), TransferAir `10..=20`
 (1 to 1,586 transfers). 2^20 already needs a large server; 2^21 would put the
 largest batch out of reach of any ordinary operator before recursion.
 Proofs are 140 to 165 KB, so at 5 sats/WU a single proof costs about
-0.008 QBTC in fees, and a 4.5 MB template holds about 25 of them.
+0.008 QBTC in fees, and a 4.5 MB template holds about 25 of them. An N=1 exit
+proof at 2^6 is 59,616 bytes, about 0.003 QBTC, which sets FORCE_BOND.
 
 ### 25.8 What the circuits do not yet cover
 
 A BATCH changes the root in more ways than the transfer circuit proves:
 
 - deposits credit an account, or create one;
-- a live N=1 exit debits an account to zero and must match its record;
-- the published fee total has to be credited to leaf 0.
+- a live N=1 exit takes an account to zero and steps its counter.
+
+The fee total no longer needs one (25.4), and neither does clearing a ticket
+by an advanced counter, which is an ExitAir record.
 
 The update circuit (`update.rs`) proves one account moving from an old root
-to a new one, which is the shape all three need, but none is wired to
-tickets yet. The proposal is that a BATCH proves a chain of roots: deposits,
-then transfers, then live exits and the fee credit, each segment with its
-own proof and public old and new roots, and L1 checks that the roots chain
-from the committed root to the new one.
+to a new one, which is the shape both need, but it is not wired to tickets
+yet. For a live exit two things are missing: the new balance has to be
+constrained to zero, so that the public debit is the whole balance, and the
+old counter has to be public, so that L1 can match it to the snapshot. The
+counter step is already public. For a deposit to a new account, the old leaf
+has to be the empty one and the new owner and auth root have to be public.
 
-### 25.9 Open for review
+A BATCH proves a chain of roots: deposits, then transfers, then live exits,
+each segment with its own proof and public old and new roots, and L1 checks
+that the roots chain from the committed root to the new one.
 
-1. Is the trailing envelope witness acceptable, given that it relies on
-   `process_block` not enforcing one witness per input?
-2. FORCE_WINDOW, FORCE_BOND and the deposit expiry: proposed 2,016 blocks,
-   the fee of one N=1 exit proof, and 4,320 blocks.
-3. Whether the fee credit to leaf 0 should be its own segment or folded into
-   the transfer circuit's last row.
-4. TransferAir up to 20 or 21.
+### 25.9 Settled with Jack
+
+1. The trailing envelope witness. `process_block` loops over the inputs and
+   never calls `is_well_formed`, while the witness hash, the weight and
+   `WIT_` cover the full list.
+2. FORCE_WINDOW 2,016 blocks, FORCE_BOND the fee of one N=1 proof, deposit
+   expiry 4,320 blocks.
+3. `total_fees` is released from the pool, not credited to leaf 0.
+4. TransferAir `10..=20`, ExitAir `6..=16`.
+5. FORCE carries an N=1 proof against a recent root, with the owner check, no
+   duplicates, the counter step on a live exit, and the bond forfeited when
+   the counter has moved.
+6. EXODUS does not re-create an empty pool.
+7. The key prefixes end in an underscore.
+
+### 25.10 Open for review
+
+1. The payout hash in the public values. The alternative is a fixed operator
+   key hash in `L2Meta` that receives the fees, which is simpler but settles
+   that only the operator can be paid for a batch.
+2. The envelope hash in the sentinel commitment.
+3. ROOT_WINDOW at 288 blocks rather than 144.
+4. FORCE_BOND as a constant, 300,000 satoshis, rather than computed.
 
 ## What is still missing
 
-The batch-end credit of the fee total to an account, if the protocol decides
-it lives on L2. And recursion, which section
-17 made the quantified case for.
+The deposit and live-exit segments of section 25.8. And recursion, which
+section 17 made the quantified case for.
