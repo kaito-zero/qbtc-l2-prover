@@ -15,6 +15,7 @@
 //! All four spend one width-16 Poseidon2 permutation a row and differ only in
 //! the columns around it, which [`perm`] holds.
 
+pub mod batch;
 pub mod canonical;
 pub mod chain;
 pub mod config;

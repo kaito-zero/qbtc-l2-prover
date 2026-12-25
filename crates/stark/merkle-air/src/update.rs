@@ -46,7 +46,7 @@ use p3_field::{PrimeCharacteristicRing, PrimeField32};
 use p3_matrix::dense::RowMajorMatrix;
 use p3_mersenne_31::Mersenne31 as F;
 use qbtc_l2_state::hash::{DIGEST_ELEMS, Digest};
-use qbtc_l2_state::limbs::LIMB_BITS;
+use qbtc_l2_state::limbs::{LIMB_BITS, PKH_LIMBS, pkh_to_limbs};
 use qbtc_l2_state::state::{Account, LEAF_ELEMS, StateTree};
 
 use crate::perm::{self, DIGEST, WIDTH};
@@ -113,8 +113,49 @@ pub const fn output() -> usize {
     perm::output(PERM)
 }
 
-/// Public values, in order.
+/// Public values every kind carries, in order: old root, new root, credit,
+/// debit, counter step, index.
 pub const PUBLIC: usize = 2 * DIGEST + 2 * BALANCE_LIMBS + 2;
+
+/// Where the account's counter sits in the leaf.
+pub const COUNTER: usize = BALANCE_LIMBS;
+
+/// Where the L2 key tree root starts in the leaf, and where the owner's key
+/// hash starts after it.
+pub const AUTH: usize = COUNTER + 1;
+pub const OWNER: usize = AUTH + DIGEST;
+
+/// Owner limbs in the leaf's first block; the rest are in its last block.
+pub const OWNER_IN_FIRST: usize = WIDTH - OWNER;
+
+/// What an update is for. The kind fixes the AIR, so a verifier knows from the
+/// key it checks against which rules the proof obeyed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// Credit, debit and counter step as the public values say; nothing else
+    /// about the account changes. A transfer's two halves, and a deposit into
+    /// an account that already exists.
+    #[default]
+    Plain,
+    /// A live single exit (section 25.8): the whole balance leaves, the
+    /// counter steps by one, and the counter before the step is public so L1
+    /// can match it against the FORCE ticket's snapshot.
+    LiveExit,
+    /// A deposit that opens an account: the old leaf is the empty leaf, and
+    /// the new one carries the key tree root and owner the ticket named.
+    Create,
+}
+
+impl Kind {
+    /// Public values past [`PUBLIC`].
+    pub const fn extra_public(self) -> usize {
+        match self {
+            Kind::Plain => 0,
+            Kind::LiveExit => 1,
+            Kind::Create => DIGEST + PKH_LIMBS,
+        }
+    }
+}
 
 /// What the update is allowed to change about the account.
 #[derive(Clone, Copy, Debug, Default)]
@@ -129,11 +170,22 @@ pub struct Delta {
 
 /// Proves one account's move from the old root to the new root.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct UpdateAir;
+pub struct UpdateAir {
+    kind: Kind,
+}
 
 impl UpdateAir {
+    /// The plain update.
     pub const fn new() -> Self {
-        Self
+        Self { kind: Kind::Plain }
+    }
+
+    pub const fn of(kind: Kind) -> Self {
+        Self { kind }
+    }
+
+    pub const fn kind(&self) -> Kind {
+        self.kind
     }
 }
 
@@ -226,7 +278,7 @@ impl BaseAir<F> for UpdateAir {
     }
 
     fn num_public_values(&self) -> usize {
-        PUBLIC
+        PUBLIC + self.kind.extra_public()
     }
 
     fn max_constraint_degree(&self) -> Option<usize> {
@@ -250,6 +302,8 @@ impl<AB: AirBuilder<F = F>> Air<AB> for UpdateAir {
         let debit = &public[2 * DIGEST + BALANCE_LIMBS..2 * DIGEST + 2 * BALANCE_LIMBS];
         let counter_step = public[2 * DIGEST + 2 * BALANCE_LIMBS].clone();
         let index = public[2 * DIGEST + 2 * BALANCE_LIMBS + 1].clone();
+        let extra = &public[PUBLIC..];
+        let kind = self.kind;
 
         let at = |row: &[AB::Var], col: usize, i: usize| -> AB::Expr { row[col + i].into() };
         let out = |row: &[AB::Var], i: usize| -> AB::Expr { row[output() + i].into() };
@@ -296,12 +350,53 @@ impl<AB: AirBuilder<F = F>> Air<AB> for UpdateAir {
         // leaf's own fields.
         {
             let gate = mark.leaf_first.clone() * (AB::Expr::ONE - new_side.clone());
-            // Ownership and the L2 key tree do not move, so every field after
-            // the balance and the counter is equal across the two leaves.
-            for i in BALANCE_LIMBS + 1..WIDTH {
-                builder.assert_zero(
-                    gate.clone() * (at(&next, INPUTS, i) - at(&local, INPUTS, i)),
-                );
+            if kind == Kind::Create {
+                // The old leaf is the empty one: every element of its first
+                // block is zero (the last block is checked below), so this
+                // cannot overwrite an account, not even one with nothing in
+                // it, whose owner and counter are still set.
+                for i in 0..WIDTH {
+                    builder.assert_zero(gate.clone() * at(&local, INPUTS, i));
+                }
+                // The new leaf takes the key tree root and the owner limbs
+                // of its first block from the public values.
+                for i in 0..DIGEST {
+                    builder.assert_zero(
+                        gate.clone() * (at(&next, INPUTS, AUTH + i) - extra[i].clone()),
+                    );
+                }
+                for i in 0..OWNER_IN_FIRST {
+                    builder.assert_zero(
+                        gate.clone() * (at(&next, INPUTS, OWNER + i) - extra[DIGEST + i].clone()),
+                    );
+                }
+            } else {
+                // Ownership and the L2 key tree do not move, so every field
+                // after the balance and the counter is equal across the two
+                // leaves.
+                for i in BALANCE_LIMBS + 1..WIDTH {
+                    builder.assert_zero(
+                        gate.clone() * (at(&next, INPUTS, i) - at(&local, INPUTS, i)),
+                    );
+                }
+            }
+            if kind == Kind::LiveExit {
+                // The whole balance leaves: the new limbs are zero, so with
+                // no credit the public debit is the old balance exactly.
+                for limb in 0..BALANCE_LIMBS {
+                    builder.assert_zero(gate.clone() * at(&next, INPUTS, limb));
+                    builder.assert_zero(gate.clone() * credit[limb].clone());
+                }
+                builder.assert_zero(gate.clone() * (counter_step.clone() - AB::Expr::ONE));
+                // The counter before the step, for the FORCE snapshot.
+                builder.assert_zero(gate.clone() * (at(&local, INPUTS, COUNTER) - extra[0].clone()));
+            }
+            if kind == Kind::Create {
+                // A deposit only adds, and a new account starts at counter 0.
+                for limb in 0..BALANCE_LIMBS {
+                    builder.assert_zero(gate.clone() * debit[limb].clone());
+                }
+                builder.assert_zero(gate.clone() * counter_step.clone());
             }
             // The counter steps by one for a sender and not at all otherwise.
             builder.assert_zero(
@@ -392,10 +487,20 @@ impl<AB: AirBuilder<F = F>> Air<AB> for UpdateAir {
         // account out of FORCE and send its exodus payout to a key nobody holds.
         let tail_gate = mark.leaf_second.clone() * (AB::Expr::ONE - new_side.clone());
         for i in 0..LEAF_ELEMS - WIDTH {
-            t.assert_zero(
-                tail_gate.clone()
-                    * (at(&next, INPUTS + DIGEST, i) - at(&local, INPUTS + DIGEST, i)),
-            );
+            if kind == Kind::Create {
+                // Opening an account: the old tail is empty and the new one
+                // is the rest of the owner the ticket named.
+                t.assert_zero(tail_gate.clone() * at(&local, INPUTS + DIGEST, i));
+                t.assert_zero(
+                    tail_gate.clone()
+                        * (at(&next, INPUTS + DIGEST, i) - extra[DIGEST + OWNER_IN_FIRST + i].clone()),
+                );
+            } else {
+                t.assert_zero(
+                    tail_gate.clone()
+                        * (at(&next, INPUTS + DIGEST, i) - at(&local, INPUTS + DIGEST, i)),
+                );
+            }
         }
 
         // Each row advances its own side and leaves the other alone.
@@ -575,6 +680,38 @@ pub fn generate_trace(update: &Update) -> (RowMajorMatrix<F>, Digest, Digest) {
 
 fn to_limb(value: u64, limb: usize) -> u64 {
     (value >> (limb as u32 * LIMB_BITS)) & ((1 << LIMB_BITS) - 1)
+}
+
+/// The public values of a live exit: the plain ones, then the counter before
+/// the step.
+pub fn live_exit_public_values(
+    old_root: Digest,
+    new_root: Digest,
+    debit: u64,
+    index: u32,
+    old_counter: u32,
+) -> Vec<F> {
+    let delta = Delta { credit: 0, debit, counter_step: 1 };
+    let mut out = public_values(old_root, new_root, &delta, index);
+    out.push(F::from_u32(old_counter));
+    out
+}
+
+/// The public values of an account opening: the plain ones, then the new
+/// account's key tree root and owner.
+pub fn create_public_values(
+    old_root: Digest,
+    new_root: Digest,
+    credit: u64,
+    index: u32,
+    auth_root: &Digest,
+    owner: &[u8; 32],
+) -> Vec<F> {
+    let delta = Delta { credit, debit: 0, counter_step: 0 };
+    let mut out = public_values(old_root, new_root, &delta, index);
+    out.extend_from_slice(auth_root);
+    out.extend_from_slice(&pkh_to_limbs(owner));
+    out
 }
 
 /// The public values an update proof carries, in the order the AIR reads them.

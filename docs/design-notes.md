@@ -1606,27 +1606,24 @@ the ticket input, the preimage, the public values and the payout and refund
 outputs, the extra fee of paying one FORCE exit comes to just over 301,500
 satoshis, so FORCE_BOND is 350,000.
 
-### 25.8 What the circuits do not yet cover
+### 25.8 The batch circuits
 
 A BATCH changes the root in more ways than the transfer circuit proves:
+deposits credit an account or open one, and a live N=1 exit takes an account
+to zero and steps its counter. Clearing a ticket by an advanced counter needs
+no new circuit, since it is an ExitAir record, and the fee total needs none
+since 25.4. Section 27 describes what was built; in short:
 
-- deposits credit an account, or create one;
-- a live N=1 exit takes an account to zero and steps its counter.
-
-The fee total no longer needs one (25.4), and neither does clearing a ticket
-by an advanced counter, which is an ExitAir record.
-
-The update circuit (`update.rs`) proves one account moving from an old root
-to a new one, which is the shape both need, but it is not wired to tickets
-yet. For a live exit two things are missing: the new balance has to be
-constrained to zero, so that the public debit is the whole balance, and the
-old counter has to be public, so that L1 can match it to the snapshot. The
-counter step is already public. For a deposit to a new account, the old leaf
-has to be the empty one and the new owner and auth root have to be public.
-
-A BATCH proves a chain of roots: deposits, then transfers, then live exits,
-each segment with its own proof and public old and new roots, and L1 checks
-that the roots chain from the committed root to the new one.
+- The update AIR takes a kind. `Plain` is the old circuit and serves a
+  deposit into an existing account. `LiveExit` also constrains the new balance
+  to zero, the credit to zero and the counter step to one, and makes the
+  counter before the step public. `Create` constrains the old leaf to the
+  empty leaf, debit and counter step to zero, and the new leaf's key tree root
+  and owner to public values.
+- A BATCH proves a chain of roots: deposits and openings, then at most one
+  transfer batch, then live exits, each segment with its own proof and public
+  old and new roots. L1 checks that they chain from the committed root to the
+  new one, and every proof carries the payout hash.
 
 ### 25.9 Settled with Jack
 
@@ -1706,7 +1703,71 @@ for both accounts of a transfer, and check that every variant is refused.
 The lesson for 25.8: every "this field does not change" constraint has to be
 stated over all twenty elements, which for this leaf means over both blocks.
 
+## 27. The batch circuits, built
+
+`merkle-air/src/update.rs` and `merkle-air/src/batch.rs`, tests in
+`merkle-air/tests/batch.rs`.
+
+### Three kinds of update
+
+The update AIR now takes a `Kind`, fixed when the AIR is built, so the key a
+verifier checks against says which rules the proof obeyed. The plain kind is
+the circuit of section 13 unchanged.
+
+| Kind | Extra constraints | Extra public values |
+|---|---|---|
+| `Plain` | none | none |
+| `LiveExit` | new balance limbs 0, credit 0, counter step 1, old counter equals the public value | the counter before the step |
+| `Create` | old leaf all twenty elements 0, debit 0, counter step 0, new key tree root and owner equal the public values | key tree root (8), owner limbs (9) |
+
+`LiveExit` needs no constraint on the debit: with the new balance zero and no
+credit, the balance equation leaves the old balance as the only debit that
+satisfies it. `Create` replaces the "nothing else changes" checks of both
+blocks by "the old leaf is empty and the new one is what the ticket named".
+An account emptied by an exit is not the empty leaf, since its owner and
+counter stay set, so an opening cannot take it over; a test checks that.
+
+### The chain
+
+`verify_batch(committed_root, new_root, payouts, segments)` is the check L1
+runs. It refuses a batch whose segments are out of order (deposits and
+openings, then at most one transfer batch, then exits), whose roots do not
+chain, that does not end at the claimed root, that is empty, whose proofs do
+not verify for exactly the step they claim, or that opens an account for the
+all-zero owner. It returns what L1 has to move: deposits, exits, fees, and the
+live exits with their snapshot counters. The honest test checks
+`L2 sum after + exits + fees = L2 sum before + deposits`, which is the pool
+equation of 25.4.
+
+Every segment AIR is wrapped in `Bound`, which appends the nine payout limbs
+to its public values without constraining them (25.4).
+
+### Measured
+
+One batch of a deposit, an opening, one transfer and a live exit, blowup 5:
+
+| Segment | Proof |
+|---|---:|
+| Deposit (`Plain`) | 57,764 bytes |
+| Opening (`Create`) | 55,748 bytes |
+| One transfer at 1,024 rows | 96,210 bytes |
+| Live exit (`LiveExit`) | 56,356 bytes |
+
+At 5 sats/WU an update segment costs about 0.0028 QBTC. That is acceptable
+for v1 but grows linearly with deposits and exits per batch. The next step is
+one AIR with many update slots and a LIVE column, as the transfer AIR has, so
+that a batch pays for one proof per kind rather than one per account.
+
+### Left to L1
+
+The circuits do not see tickets. L1 still has to check that a deposit's index
+and amount are the ticket's, that an opening's index, key tree root and owner
+are the ticket's, that a live exit's index and old counter are the open FORCE
+ticket's, and how an opening's index is chosen (any empty leaf is sound; the
+next unused index keeps the claimed-id bitmap dense).
+
 ## What is still missing
 
-The deposit and live-exit segments of section 25.8. And recursion, which
-section 17 made the quantified case for.
+A multi-slot update AIR, so a batch with many deposits or exits pays for one
+proof per kind (section 27). And recursion, which section 17 made the
+quantified case for.
