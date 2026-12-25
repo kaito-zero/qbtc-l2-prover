@@ -1224,7 +1224,7 @@ already taken by the verifying-key work, so it is 25.
 The first draft was read against a private tree at c0ac03e that had fallen
 behind. Since the second, everything is checked against the public
 `Q-Jack-core/quantum-btc`, now at 5a18233. This draft carries Jack's review of
-the second: what he settled is in 25.9, and what is still open in 25.10.
+the second and third: what he settled is in 25.9, and what is still open in 25.10.
 
 ### 25.1 What the L1 code fixes
 
@@ -1544,8 +1544,8 @@ Two limits for v1. The mempool does not admit a child of an unconfirmed
 parent, so over gossip a pool output is spent by one BATCH per block; chained
 batches in one block remain possible for a miner who builds them itself.
 And `sendrawtransaction` refuses anything over `MAX_WALLET_TX_BYTES`
-(2.5 MB), so either QL2 transactions are allowed up to the template limit on
-that path, or batches above 2.5 MB travel by gossip only.
+(2.5 MB) today; for QL2 transactions the cap is lifted to the template limit
+(25.9, item 14).
 
 Peer banning stays for malformed envelopes (bad magic, unknown kind,
 log_height outside the table, undecodable proof). A batch that fails only
@@ -1655,12 +1655,19 @@ that the roots chain from the committed root to the new one.
 12. Pages to write come from the union of `L2Undo` entries; `--rescan` writes
     the L2 keys.
 13. The key prefixes end in an underscore.
+14. `sendrawtransaction` takes QL2 transactions up to
+    `MAX_TEMPLATE_BLOCK_BYTES - BLOCK_TEMPLATE_RESERVE_BYTES` (4,434,464
+    bytes), so an external prover can submit a full batch over RPC.
+    `decode_raw_tx_bytes`, which runs before witnesses are looked at and is
+    shared with `decoderawtransaction`, decodes up to that cap;
+    `broadcast_verified_tx` keeps `MAX_WALLET_TX_BYTES` for everything else.
+    The rest of the path has room: about 8.9 MB of hex under the 16 MiB body
+    limit in `rpc.rs`, about 8.4 MB of CBOR under the 16 MiB Yamux window and
+    the 64 MiB `wide_cbor` response cap.
 
 ### 25.10 Open
 
-1. `sendrawtransaction`: lift `MAX_WALLET_TX_BYTES` to the template limit for
-   QL2 transactions, or leave large batches to gossip.
-2. One fork height for the L2 and `ASERT_CUBIC_FIX_HEIGHT`, or the ASERT fix
+1. One fork height for the L2 and `ASERT_CUBIC_FIX_HEIGHT`, or the ASERT fix
    first. Jack's call, once 25.8 is wired up and the size of the L1 patch is
    known.
 
