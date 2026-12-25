@@ -383,6 +383,21 @@ impl<AB: AirBuilder<F = F>> Air<AB> for UpdateAir {
         // --- what carries between rows ---------------------------------------
         let mut t = builder.when_transition();
 
+        // The first block's check above covers sixteen of the leaf's twenty
+        // elements. The other four are the last limbs of the owner's key
+        // hash, and they sit in the leaf's last block, which the old side
+        // compresses on its second-compression row and the new side on the
+        // row after. They may not change either: without this a prover could
+        // rewrite the tail of any account's owner, and with it lock the
+        // account out of FORCE and send its exodus payout to a key nobody holds.
+        let tail_gate = mark.leaf_second.clone() * (AB::Expr::ONE - new_side.clone());
+        for i in 0..LEAF_ELEMS - WIDTH {
+            t.assert_zero(
+                tail_gate.clone()
+                    * (at(&next, INPUTS + DIGEST, i) - at(&local, INPUTS + DIGEST, i)),
+            );
+        }
+
         // Each row advances its own side and leaves the other alone.
         for i in 0..DIGEST {
             let advance_new = new_side.clone();

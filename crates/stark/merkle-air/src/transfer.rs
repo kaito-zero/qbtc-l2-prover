@@ -778,6 +778,21 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
             builder.assert_zero(mark.leaf_second.clone() * at(&local, INPUTS + DIGEST, i));
         }
 
+        // The four leaf elements past the first block are the last limbs of
+        // the owner's key hash. The first block's check does not reach them,
+        // so they are held equal across the old and new leaf here, on the old
+        // side's second compression, whose next row is the new side's.
+        {
+            let tail_gate = mark.leaf_second.clone() * (AB::Expr::ONE - new_side.clone());
+            let mut t = builder.when_transition();
+            for i in 0..LEAF_ELEMS - WIDTH {
+                t.assert_zero(
+                    tail_gate.clone()
+                        * (at(&next, INPUTS + DIGEST, i) - at(&local, INPUTS + DIGEST, i)),
+                );
+            }
+        }
+
         // --- the paths -----------------------------------------------------------
         for i in 0..DIGEST {
             let left = at(&local, INPUTS, i);

@@ -167,3 +167,20 @@ fn diverging_siblings_are_refused() {
     let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &public));
     assert!(result.is_err(), "the two paths used different siblings");
 }
+
+
+/// The owner's key hash is twenty-element leaf data split across two blocks;
+/// its last four limbs are in the second. Changing them is refused.
+#[test]
+fn the_owner_tail_cannot_change() {
+    for byte in [31usize, 20, 18] {
+        let (h, mut tree, mut update) = fixture();
+        let old_root = tree.root();
+        update.new.l1_owner_pkh[byte] ^= 0x5a;
+        let (trace, _, _) = generate_trace(&update);
+        tree.set(&h, SENDER, update.new);
+        let public = public_values(old_root, tree.root(), &update.delta, SENDER);
+        let result = std::panic::catch_unwind(move || check_constraints(&UpdateAir::new(), &trace, &public));
+        assert!(result.is_err(), "byte {byte} of the owner changed and was accepted");
+    }
+}

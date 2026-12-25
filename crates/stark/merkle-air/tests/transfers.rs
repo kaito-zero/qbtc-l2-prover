@@ -655,3 +655,28 @@ fn assert_fees_refused(claim: impl Fn(u64) -> u64) {
     std::panic::set_hook(hook);
     assert!(result.is_err(), "the circuit accepted a fee total of {claimed}, not {honest}");
 }
+
+
+/// Neither account's owner may change in a transfer, including the four owner
+/// limbs that sit in the leaf's last block.
+#[test]
+fn neither_owner_can_change() {
+    for recipient in [true, false] {
+        for byte in [31usize, 0] {
+            let (h, mut tree, mut batch, old_root, _) = fixture();
+            if recipient {
+                batch[0].recipient_after.l1_owner_pkh[byte] ^= 0x5a;
+            } else {
+                batch[0].sender_after.l1_owner_pkh[byte] ^= 0x5a;
+            }
+            // Rebuild the roots the forged leaves lead to.
+            tree.set(&h, SENDER, batch[0].sender_after);
+            tree.set(&h, RECIPIENT, batch[0].recipient_after);
+            let pv = public_for(old_root, tree.root(), &batch);
+            let trace = generate_trace(&batch);
+            let air = TransferAir::new(batch.len());
+            let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &pv));
+            assert!(result.is_err(), "recipient={recipient} byte {byte}: the owner changed and was accepted");
+        }
+    }
+}

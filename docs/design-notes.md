@@ -1671,6 +1671,41 @@ that the roots chain from the committed root to the new one.
    first. Jack's call, once 25.8 is wired up and the size of the L1 patch is
    known.
 
+## 26. The owner's last four limbs were not held
+
+Found while reading the update AIR for 25.8, fixed in the same commit.
+
+A leaf is twenty elements: two balance limbs, the counter, the eight-element
+L2 key tree root and the nine limbs of the L1 owner's key hash. The first
+compression takes elements 0 to 15, and the second takes the first one's
+digest with elements 16 to 19, which are owner limbs 5 to 8. Both the update
+AIR and the transfer AIR checked that an update leaves the account's other
+fields alone with a loop over the first block only, `COUNTER + 1..WIDTH`.
+Nothing tied the last block of the old leaf to the last block of the new.
+
+So a proof could change the last four limbs of the owner of any account a
+transfer touched, sender or recipient, and still verify. A probe test showed
+both AIRs accepting a flipped last byte. Taking money that way is out of
+reach: an attacker would need an ML-DSA key whose hash agrees with the
+victim's in its first five limbs. But writing in a value nobody holds is
+enough to break the escape hatch. FORCE requires the filer to spend an
+output whose key hash is the leaf's owner, so the victim could no longer
+file, and the exodus would pay the account's balance to a key that does not
+exist. A sequencer could freeze any account it routed a transfer through.
+
+The exit AIR was not affected: it reads owner limbs 5 to 8 from the leaf's
+last block into the exit record explicitly (section 21).
+
+The fix is four degree-2 transition constraints in each AIR, on the old
+side's second-compression row, whose next row is the new side's: the four
+tail elements are equal. No column, row or preprocessed value changes, so the
+verifying keys stay as they were. `the_owner_tail_cannot_change` and
+`neither_owner_can_change` flip owner bytes in the last block and the first,
+for both accounts of a transfer, and check that every variant is refused.
+
+The lesson for 25.8: every "this field does not change" constraint has to be
+stated over all twenty elements, which for this leaf means over both blocks.
+
 ## What is still missing
 
 The deposit and live-exit segments of section 25.8. And recursion, which
