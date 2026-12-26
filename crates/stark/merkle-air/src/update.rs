@@ -445,14 +445,16 @@ impl<AB: AirBuilder<F = F>> Air<AB> for UpdateAir {
             let sib = at(&local, SIB, i);
             // Running digest on the left when the bit is zero, sibling on the
             // right, and the other way round when it is one.
-            builder.assert_zero(
-                mark.path.clone()
-                    * (AB::Expr::ONE - bit.clone())
-                    * ((left.clone() - side(i)) + (right.clone() - sib.clone())),
-            );
-            builder.assert_zero(
-                mark.path.clone() * bit.clone() * ((left - sib) + (right - side(i))),
-            );
+            // Four constraints, not two sums: with only `left + right` pinned
+            // a prover hashes the tree's real pair while the running digest is a
+            // leaf that was never there, and hides the difference in the sibling.
+            let off = mark.path.clone() * (AB::Expr::ONE - bit.clone());
+            let on = mark.path.clone() * bit.clone();
+            let running = side(i);
+            builder.assert_zero(off.clone() * (left.clone() - running.clone()));
+            builder.assert_zero(off * (right.clone() - sib.clone()));
+            builder.assert_zero(on.clone() * (left - sib));
+            builder.assert_zero(on * (right - running));
         }
 
         // Both paths end where they are meant to.

@@ -184,3 +184,70 @@ fn the_owner_tail_cannot_change() {
         assert!(result.is_err(), "byte {byte} of the owner changed and was accepted");
     }
 }
+
+/// Each input of a path compression has to be pinned on its own. Pinning only
+/// the sum of the two lets a prover hash the tree's real pair while the
+/// running digest is a leaf that was never in the tree, and absorb the
+/// difference in the sibling.
+#[test]
+fn an_old_leaf_that_is_not_in_the_tree_is_refused() {
+    use p3_matrix::dense::RowMajorMatrix;
+    use qbtc_l2_merkle_air::perm;
+    use qbtc_l2_merkle_air::update::{FIRST_PATH_ROW, INPUTS, OLD, SIB};
+
+    for index in [SENDER, SENDER - 1] {
+        let (h, tree, honest) = {
+            let (h, mut tree, u) = fixture();
+            let account = tree.account(SENDER);
+            tree.set(&h, index, account);
+            (h, tree, u)
+        };
+        let old_root = tree.root();
+        let siblings = tree.path(index);
+        let real_leaf = tree.account(index).hash(&h);
+
+        // The account claims a balance it never had.
+        let mut fake_old = tree.account(index);
+        fake_old.balance = 1_000_000 * 100_000_000;
+        let mut fake_new = fake_old;
+        fake_new.balance -= AMOUNT + FEE;
+        fake_new.leaf_counter += 1;
+        let fake_leaf = fake_old.hash(&h);
+
+        let mut bent = siblings.clone();
+        for i in 0..8 {
+            bent[0][i] = real_leaf[i] + siblings[0][i] - fake_leaf[i];
+        }
+        let forged =
+            Update { index, old: fake_old, new: fake_new, siblings: bent.clone(), delta: honest.delta };
+        let (trace, _, new_root) = generate_trace(&forged);
+        let mut values = trace.values;
+
+        // The old side hashes the real pair at level 0 and climbs from there.
+        let mut running = real_leaf;
+        for level in 0..PATH_LEVELS {
+            let row = FIRST_PATH_ROW + 2 * level;
+            let right_side = (index >> level) & 1 == 1;
+            let (l, r) = if right_side { (siblings[level], running) } else { (running, siblings[level]) };
+            let mut state = [F::ZERO; 16];
+            state[..8].copy_from_slice(&l);
+            state[8..].copy_from_slice(&r);
+            let cells = &mut values[row * WIDTH_COLS..(row + 1) * WIDTH_COLS];
+            assert_eq!(cells[SIB], bent[level][0]);
+            running = perm::fill(cells, INPUTS, state);
+            for later in [row + 1, row + 2] {
+                if later < ROWS {
+                    values[later * WIDTH_COLS + OLD..later * WIDTH_COLS + OLD + 8]
+                        .copy_from_slice(&running);
+                }
+            }
+        }
+        assert_eq!(running, old_root, "the forgery has to reach the real old root");
+
+        let trace = RowMajorMatrix::new(values, WIDTH_COLS);
+        let public = public_values(old_root, new_root, &forged.delta, index);
+        let result =
+            std::panic::catch_unwind(move || check_constraints(&UpdateAir::new(), &trace, &public));
+        assert!(result.is_err(), "index {index}: spent a balance the tree never held");
+    }
+}

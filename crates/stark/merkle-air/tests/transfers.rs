@@ -680,3 +680,99 @@ fn neither_owner_can_change() {
         }
     }
 }
+
+/// Overwrite a run of path rows so they hash the tree's real nodes while the
+/// sibling column keeps what the trace was built with. `column` is where the
+/// running digest enters a row and `stride` the rows between levels.
+fn climb_the_real_path(
+    trace: &mut p3_matrix::dense::RowMajorMatrix<F>,
+    base: usize,
+    stride: usize,
+    column: usize,
+    id: u32,
+    leaf: [F; 8],
+    siblings: &[[F; 8]],
+) -> [F; 8] {
+    use qbtc_l2_merkle_air::perm;
+    use qbtc_l2_merkle_air::transfer::PERM;
+    let mut running = leaf;
+    for (level, sibling) in siblings.iter().enumerate() {
+        let row = base + stride * level;
+        if level > 0 {
+            for r in row + 1 - stride..=(row + stride - 1) {
+                trace.values[r * WIDTH_COLS + column..][..8].copy_from_slice(&running);
+            }
+        }
+        let (l, r) = if (id >> level) & 1 == 0 { (running, *sibling) } else { (*sibling, running) };
+        let mut state = [F::ZERO; 16];
+        state[..8].copy_from_slice(&l);
+        state[8..].copy_from_slice(&r);
+        let start = row * WIDTH_COLS;
+        running = perm::fill(&mut trace.values[start..start + WIDTH_COLS], PERM, state);
+    }
+    // An update's old side is still carried for the two rows after its path.
+    if stride == 2 {
+        let last = base + stride * (siblings.len() - 1);
+        for r in last + 1..=last + 2 {
+            trace.values[r * WIDTH_COLS + column..][..8].copy_from_slice(&running);
+        }
+    }
+    running
+}
+
+/// A sibling that makes `fake + sibling` equal the real pair's sum.
+fn bend(real: [F; 8], sibling: [F; 8], fake: [F; 8]) -> [F; 8] {
+    core::array::from_fn(|i| real[i] + sibling[i] - fake[i])
+}
+
+fn assert_trace_refused(what: &str, trace: p3_matrix::dense::RowMajorMatrix<F>, pv: Vec<F>) {
+    let air = TransferAir::new(1);
+    let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &pv));
+    assert!(result.is_err(), "{what}: the forged trace satisfied every constraint");
+}
+
+/// Spending somebody else's account with one's own key, by hiding the
+/// difference between the two public keys in the key path's first sibling.
+#[test]
+fn a_strangers_key_cannot_hide_in_the_key_path_sibling() {
+    use qbtc_l2_merkle_air::transfer::{ACC, KEY_PATH_BASE};
+    let h = Hasher::new();
+    let (_, _, mut batch, old_root, new_root) = fixture();
+    let w = &mut batch[0];
+    let (real_key, real_siblings) = (w.signature_public_key, w.key_siblings.clone());
+    let signed = signer(77, 5).sign(&h, &w.tx.digest(&h), 4);
+    w.key_siblings[0] = bend(real_key, real_siblings[0], signed.public_key);
+    w.signature = signed.signature;
+    w.digits = signed.digits;
+    w.signature_public_key = signed.public_key;
+    let auth_root = w.sender_before.l2_auth_root;
+    let mut trace = generate_trace(&batch);
+    let top = climb_the_real_path(&mut trace, KEY_PATH_BASE, 1, ACC, 4, real_key, &real_siblings);
+    assert_eq!(top, auth_root, "the forgery has to reach the account's key tree");
+    assert_trace_refused("a stranger's key", trace, public_for(old_root, new_root, &batch));
+}
+
+/// Spending a balance the sender's leaf never held, the same way.
+#[test]
+fn a_sender_leaf_that_is_not_in_the_tree_is_refused() {
+    use qbtc_l2_merkle_air::transfer::{OLD, SENDER_BASE};
+    let h = Hasher::new();
+    let (_, _, mut batch, old_root, _) = fixture();
+    let w = &mut batch[0];
+    let (real_leaf, real_siblings) = (w.sender_before.hash(&h), w.sender_siblings.clone());
+    w.sender_before.balance += 1 << 40;
+    w.sender_after.balance += 1 << 40;
+    let fake = w.sender_before.hash(&h);
+    w.sender_siblings[0] = bend(real_leaf, real_siblings[0], fake);
+    // The tree the forged write leaves behind, where the recipient's path
+    // meets the sender's at the highest bit they differ in.
+    let after = w.sender_after.hash(&h);
+    let meet = (SENDER ^ RECIPIENT).ilog2() as usize;
+    w.recipient_siblings[meet] = climb(&h, SENDER, after, &w.sender_siblings[..meet]);
+    w.mid_root = climb(&h, SENDER, after, &w.sender_siblings);
+    let new_root = climb(&h, RECIPIENT, w.recipient_after.hash(&h), &w.recipient_siblings);
+    let mut trace = generate_trace(&batch);
+    let top = climb_the_real_path(&mut trace, SENDER_BASE + 4, 2, OLD, SENDER, real_leaf, &real_siblings);
+    assert_eq!(top, old_root, "the forgery has to reach the real old root");
+    assert_trace_refused("a balance never held", trace, public_for(old_root, new_root, &batch));
+}

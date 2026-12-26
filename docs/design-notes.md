@@ -637,6 +637,19 @@ Changing the balance does not change the siblings, only the nodes above the
 leaf, so one set of siblings read from the tree before the update serves both
 paths.
 
+The two inputs of each path compression are pinned separately, against the
+running digest and against the sibling. An earlier version pinned only their
+sum, one constraint an element, and that was unsound: the sibling column is the
+prover's to choose, so a prover could hash the tree's real pair while the
+running digest was a leaf that had never been in the tree, and put the
+difference in the sibling. It let an update start from an invented balance, and
+the same form in the key path let a stranger's one-time key stand in for the
+account's. The forced-exit circuit reads its path differently and was not
+affected. `an_old_leaf_that_is_not_in_the_tree_is_refused`,
+`a_sender_leaf_that_is_not_in_the_tree_is_refused` and
+`a_strangers_key_cannot_hide_in_the_key_path_sibling` build those forgeries in
+full, and all three satisfied every constraint before the change.
+
 ### A thirty-bit range check for nothing
 
 Balances are two thirty-bit limbs, so `old + credit = new + debit` needs a borrow

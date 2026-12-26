@@ -798,14 +798,16 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
             let left = at(&local, INPUTS, i);
             let right = at(&local, INPUTS + DIGEST, i);
             let sib = at(&local, SIB, i);
-            builder.assert_zero(
-                mark.path.clone()
-                    * (AB::Expr::ONE - bit.clone())
-                    * ((left.clone() - side(i)) + (right.clone() - sib.clone())),
-            );
-            builder.assert_zero(
-                mark.path.clone() * bit.clone() * ((left - sib) + (right - side(i))),
-            );
+            // Four constraints, not two sums: with only `left + right` pinned
+            // a prover hashes the tree's real pair while the running digest is a
+            // leaf that was never there, and hides the difference in the sibling.
+            let off = mark.path.clone() * (AB::Expr::ONE - bit.clone());
+            let on = mark.path.clone() * bit.clone();
+            let running = side(i);
+            builder.assert_zero(off.clone() * (left.clone() - running.clone()));
+            builder.assert_zero(off * (right.clone() - sib.clone()));
+            builder.assert_zero(on.clone() * (left - sib));
+            builder.assert_zero(on * (right - running));
         }
 
         // Each update climbs from the account the transfer names.
@@ -946,14 +948,15 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
                 let right = at(&local, INPUTS + DIGEST, i);
                 let sib = at(&local, SIB, i);
                 let running = at(&local, ACC, i);
-                builder.assert_zero(
-                    gate.clone()
-                        * (AB::Expr::ONE - bit.clone())
-                        * ((left.clone() - running.clone()) + (right.clone() - sib.clone())),
-                );
-                builder.assert_zero(
-                    gate.clone() * bit.clone() * ((left - sib) + (right - running)),
-                );
+                // Four constraints, not two sums: with only `left + right` pinned
+                // a prover hashes the tree's real pair while the running digest is a
+                // leaf that was never there, and hides the difference in the sibling.
+                let off = gate.clone() * (AB::Expr::ONE - bit.clone());
+                let on = gate.clone() * bit.clone();
+                builder.assert_zero(off.clone() * (left.clone() - running.clone()));
+                builder.assert_zero(off * (right.clone() - sib.clone()));
+                builder.assert_zero(on.clone() * (left - sib));
+                builder.assert_zero(on * (right - running));
             }
 
             // The leaf is the one the nonce names, and twenty levels consume
