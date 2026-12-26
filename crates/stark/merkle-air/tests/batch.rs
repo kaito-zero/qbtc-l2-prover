@@ -10,9 +10,10 @@ use p3_air::check_constraints;
 use p3_field::PrimeCharacteristicRing;
 use p3_mersenne_31::Mersenne31 as F;
 use qbtc_l2_merkle_air::batch::{
-    Reject, Segment, Step, Summary, prove_create, prove_deposit, prove_live_exit, prove_transfers,
-    verify_batch,
+    Opening, Reject, Segment, Step, Summary, prove_deposits, prove_live_exits, prove_openings,
+    prove_transfers, verify_batch,
 };
+use qbtc_l2_merkle_air::multi::{self, Record};
 use qbtc_l2_merkle_air::update::{
     self, Delta, Kind, PATH_LEVELS, Update, UpdateAir, create_public_values,
     live_exit_public_values,
@@ -25,6 +26,7 @@ use qbtc_l2_state::wots::Wots;
 const A: u32 = 5;
 const B: u32 = 9;
 const C: u32 = 12;
+const D: u32 = 13;
 const PAYOUTS: [u8; 32] = [0x42; 32];
 
 fn signer(seed: u32) -> Signer {
@@ -56,22 +58,31 @@ fn world() -> World {
 }
 
 fn total(tree: &StateTree) -> u64 {
-    [A, B, C].iter().map(|&i| tree.account(i).balance).sum()
+    [A, B, C, D].iter().map(|&i| tree.account(i).balance).sum()
 }
 
-/// Deposit into B, open C, transfer A to C, pay B out.
+/// Deposit into B twice and A once, open C and D, transfer A to C, pay B and D
+/// out.
 fn honest(w: &mut World) -> Vec<Segment> {
     let (h, tree) = (&w.h, &mut w.tree);
     vec![
-        prove_deposit(tree, h, B, 40_000, &PAYOUTS),
-        prove_create(tree, h, C, 25_000, w.sk_c.root(), [3; 32], &PAYOUTS),
+        prove_deposits(tree, h, &[(B, 15_000), (A, 1_000), (B, 25_000)], &PAYOUTS),
+        prove_openings(
+            tree,
+            h,
+            &[
+                Opening { index: C, amount: 25_000, auth_root: w.sk_c.root(), owner: [3; 32] },
+                Opening { index: D, amount: 700, auth_root: w.sk_c.root(), owner: [4; 32] },
+            ],
+            &PAYOUTS,
+        ),
         prove_transfers(
             tree,
             h,
             &[(&w.sk_a, Transfer { sender_id: A, recipient_id: C, amount: 10_000, fee: 50, nonce: 0 })],
             &PAYOUTS,
         ),
-        prove_live_exit(tree, h, B, &PAYOUTS),
+        prove_live_exits(tree, h, &[B, D], &PAYOUTS),
     ]
 }
 
@@ -86,7 +97,7 @@ fn an_honest_batch_chains_and_balances() {
     for seg in &segs {
         println!("{:?}: {} bytes", seg.step, postcard::to_allocvec(&seg.proof).unwrap().len());
     }
-    assert_eq!(summary, Summary { deposits: 65_000, exits: 43_000, fees: 50, paid: vec![(B, 43_000, 2)] });
+    assert_eq!(summary, Summary { deposits: 66_700, exits: 43_700, fees: 50, paid: vec![(B, 43_000, 2), (D, 700, 0)] });
     // pool_out = pool_in + deposits - exits - fees keeps the pool equal to the
     // sum of the L2 balances.
     assert_eq!(after + summary.exits + summary.fees, before + summary.deposits);
@@ -121,8 +132,8 @@ fn an_exit_before_a_deposit_is_refused_even_when_the_roots_chain() {
     let mut w = world();
     let committed = w.tree.root();
     let segs = vec![
-        prove_live_exit(&mut w.tree, &w.h, B, &PAYOUTS),
-        prove_deposit(&mut w.tree, &w.h, A, 1_000, &PAYOUTS),
+        prove_live_exits(&mut w.tree, &w.h, &[B], &PAYOUTS),
+        prove_deposits(&mut w.tree, &w.h, &[(A, 1_000)], &PAYOUTS),
     ];
     assert_eq!(verify_batch(committed, w.tree.root(), &PAYOUTS, &segs).unwrap_err(), Reject::Order(1));
 }
@@ -131,9 +142,10 @@ fn an_exit_before_a_deposit_is_refused_even_when_the_roots_chain() {
 fn a_proof_does_not_pass_as_another_kind() {
     let mut w = world();
     let committed = w.tree.root();
-    let mut seg = prove_deposit(&mut w.tree, &w.h, B, 3_000, &PAYOUTS);
+    let mut seg = prove_deposits(&mut w.tree, &w.h, &[(B, 3_000)], &PAYOUTS);
     // Same index, same amount, same roots, now claimed as an exit of it.
-    seg.step = Step::LiveExit { index: B, amount: 3_000, old_counter: 2 };
+    let record = Record { index: B, amount: 3_000, old_counter: 2, opened: None };
+    seg.step = Step::Updates { kind: multi::Kind::LiveExit, height: 128, records: vec![record] };
     let end = seg.new_root;
     assert_eq!(verify_batch(committed, end, &PAYOUTS, &[seg]).unwrap_err(), Reject::Proof(0));
 }
@@ -142,12 +154,56 @@ fn a_proof_does_not_pass_as_another_kind() {
 fn an_opening_needs_a_real_owner() {
     let mut w = world();
     let committed = w.tree.root();
-    let mut seg = prove_create(&mut w.tree, &w.h, C, 1, w.sk_c.root(), [3; 32], &PAYOUTS);
-    if let Step::Create { owner, .. } = &mut seg.step {
-        *owner = [0; 32];
+    let opening = Opening { index: C, amount: 1, auth_root: w.sk_c.root(), owner: [3; 32] };
+    let mut seg = prove_openings(&mut w.tree, &w.h, &[opening], &PAYOUTS);
+    if let Step::Updates { records, .. } = &mut seg.step {
+        records[0].opened.as_mut().unwrap().1 = [0; 32];
     }
     let end = seg.new_root;
     assert_eq!(verify_batch(committed, end, &PAYOUTS, &[seg]).unwrap_err(), Reject::ZeroOwner(0));
+}
+
+/// The circuit sees field elements, so an index or a counter one field order
+/// up folds to the same digest. L1 has to refuse the entry before the fold.
+#[test]
+fn an_entry_that_aliases_in_the_field_is_refused() {
+    use qbtc_l2_merkle_air::multi::records_digest;
+    const P: u32 = (1 << 31) - 1;
+    let mut w = world();
+    let committed = w.tree.root();
+    let mut seg = prove_live_exits(&mut w.tree, &w.h, &[B], &PAYOUTS);
+    let end = seg.new_root;
+    let Step::Updates { records: honest, .. } = seg.step.clone() else { unreachable!() };
+    let bends: [fn(&mut Record); 5] = [
+        |r| r.index += P,
+        |r| r.old_counter += P,
+        |r| r.index = 1 << 30,
+        |r| r.amount += 1 << 60,
+        |r| r.opened = Some(([F::ZERO; 8], [1; 32])),
+    ];
+    for (i, bend) in bends.into_iter().enumerate() {
+        let mut records = honest.clone();
+        bend(&mut records[0]);
+        if i < 2 {
+            assert_eq!(records_digest(&w.h, &records), records_digest(&w.h, &honest), "no alias to refuse");
+        }
+        seg.step = Step::Updates { kind: multi::Kind::LiveExit, height: 128, records };
+        let segs = [seg];
+        assert_eq!(verify_batch(committed, end, &PAYOUTS, &segs).unwrap_err(), Reject::Record(0), "bend {i}");
+        [seg] = segs;
+    }
+    for (height, records, why) in [
+        (128, vec![], Reject::Record(0)),
+        (128, vec![honest[0].clone(); 2], Reject::Record(0)),
+        (64, honest.clone(), Reject::Height(0)),
+        (200, honest.clone(), Reject::Height(0)),
+        (1 << 17, honest.clone(), Reject::Height(0)),
+    ] {
+        seg.step = Step::Updates { kind: multi::Kind::LiveExit, height, records };
+        let segs = [seg];
+        assert_eq!(verify_batch(committed, end, &PAYOUTS, &segs).unwrap_err(), why);
+        [seg] = segs;
+    }
 }
 
 // --- the circuits on their own ------------------------------------------------

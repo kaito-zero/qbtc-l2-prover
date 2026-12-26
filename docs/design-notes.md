@@ -1237,7 +1237,7 @@ already taken by the verifying-key work, so it is 25.
 The first draft was read against a private tree at c0ac03e that had fallen
 behind. Since the second, everything is checked against the public
 `Q-Jack-core/quantum-btc`, now at 5a18233. This draft carries Jack's review of
-the second and third: what he settled is in 25.9, and what is still open in 25.10.
+the second and third: what he settled is in 25.9 and 25.10.
 
 ### 25.1 What the L1 code fixes
 
@@ -1675,11 +1675,13 @@ since 25.4. Section 27 describes what was built; in short:
     limit in `rpc.rs`, about 8.4 MB of CBOR under the 16 MiB Yamux window and
     the 64 MiB `wide_cbor` response cap.
 
-### 25.10 Open
+### 25.10 Settled since
 
-1. One fork height for the L2 and `ASERT_CUBIC_FIX_HEIGHT`, or the ASERT fix
-   first. Jack's call, once 25.8 is wired up and the size of the L1 patch is
-   known.
+1. One fork height covers both the L2 and `ASERT_CUBIC_FIX_HEIGHT`, set once
+   the L1 patch is wired up.
+2. An opening's index is the next unused one, and L1 requires it.
+3. The multi-slot update circuit goes into v1 before the verifying keys are
+   frozen. It is built: section 28.
 
 ## 26. The owner's last four limbs were not held
 
@@ -1767,20 +1769,82 @@ One batch of a deposit, an opening, one transfer and a live exit, blowup 5:
 | Live exit (`LiveExit`) | 56,356 bytes |
 
 At 5 sats/WU an update segment costs about 0.0028 QBTC. That is acceptable
-for v1 but grows linearly with deposits and exits per batch. The next step is
-one AIR with many update slots and a LIVE column, as the transfer AIR has, so
-that a batch pays for one proof per kind rather than one per account.
+for v1 but grows linearly with deposits and exits per batch. Section 28
+replaces these segments with one proof per kind.
 
 ### Left to L1
 
 The circuits do not see tickets. L1 still has to check that a deposit's index
 and amount are the ticket's, that an opening's index, key tree root and owner
 are the ticket's, that a live exit's index and old counter are the open FORCE
-ticket's, and how an opening's index is chosen (any empty leaf is sound; the
-next unused index keeps the claimed-id bitmap dense).
+ticket's, and that an opening's index is the next unused one (any empty leaf
+is sound; this one keeps the claimed-id bitmap dense, 25.10).
+
+## 28. Many updates in one proof
+
+`merkle-air/src/multi.rs`, tests in `merkle-air/tests/multi.rs`. It replaces
+the single-update segments of section 27 in `batch.rs`: a batch step is now a
+kind (`Deposit`, `Opening`, `LiveExit`), a height and a list of records.
+
+### Shape
+
+A slot is the single update's sixty-four rows with one fold row between the
+leaves and the paths, or two for an opening, so 65 or 66 rows. The markers are
+preprocessed and cover every slot the height holds, so there is one verifying
+key per kind and height. `LIVE` cuts the empty slots off, as in sections 23
+and 24. A `ROOT` column runs through the slots: a live slot's old path has to
+end on it, and its new path replaces it.
+
+### The list is bound by a digest
+
+Public values per account would make the key depend on the batch, so the
+circuit folds a record per slot into a running digest and publishes the last
+one:
+
+```text
+acc = compress(acc, [index, amount low, amount high, old counter, 0, 0, 0, 0])
+acc = compress(acc, new leaf digest)                        openings only
+```
+
+The new leaf's digest stands for the key tree root and the owner. L1 has both
+from the ticket and hashes the leaf itself.
+
+### What L1 checks before it folds
+
+The circuit sees field elements. An index or a counter raised by the field's
+order folds to the same digest, so L1 refuses a record whose index is not under
+2^30, whose counter is not under 2^31 - 1, or whose amount is not under 2^60.
+The single-update segments did not check the index or the counter either.
+`an_entry_that_aliases_in_the_field_is_refused` shows the aliases and that
+they are refused.
+
+### Tests
+
+Each of the 51 constraint statements was removed in turn, and every removal
+makes a test fail. The tests that do it build whole forgeries, consistent
+everywhere except at the one rule they break, including the sibling forgery of
+section 13.
+
+### Measured
+
+Blowup 5, two CPU cores, times include the preprocessed setup. A verifier that
+stores its keys does not pay that part.
+
+| Updates | Rows | Proof | Per update | Proved in |
+|---:|---:|---:|---:|---:|
+| 1 deposit | 128 | 68,790 bytes | 68,790 | 43 ms |
+| 15 deposits | 1,024 | 89,850 bytes | 5,990 | 0.34 s |
+| 100 deposits | 8,192 | 122,974 bytes | 1,230 | 4 s |
+| 1,008 deposits | 65,536 | 156,770 bytes | 156 | 28 s |
+| 100 openings | 8,192 | 121,502 bytes | 1,215 | 3 s |
+| 1,008 live exits | 65,536 | 152,226 bytes | 151 | 27 s |
+
+One update alone costs about 13 KB more than the single-update circuit did.
+From two on the list is smaller.
+
+`batch.rs` accepts heights `7..=16` for updates. That range is a proposal, not
+yet settled for L1.
 
 ## What is still missing
 
-A multi-slot update AIR, so a batch with many deposits or exits pays for one
-proof per kind (section 27). And recursion, which section 17 made the
-quantified case for.
+Recursion, which section 17 made the quantified case for.

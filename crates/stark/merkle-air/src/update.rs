@@ -680,7 +680,7 @@ pub fn generate_trace(update: &Update) -> (RowMajorMatrix<F>, Digest, Digest) {
     (RowMajorMatrix::new(values, WIDTH_COLS), roots[0], roots[1])
 }
 
-fn to_limb(value: u64, limb: usize) -> u64 {
+pub(crate) fn to_limb(value: u64, limb: usize) -> u64 {
     (value >> (limb as u32 * LIMB_BITS)) & ((1 << LIMB_BITS) - 1)
 }
 

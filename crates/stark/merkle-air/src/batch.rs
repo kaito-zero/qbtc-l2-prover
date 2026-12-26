@@ -3,14 +3,17 @@
 //! A batch moves the committed state root to a new one in segments, each with
 //! its own proof and its own public old and new root:
 //!
-//! 1. deposits, each one update: a credit into an account that exists
-//!    ([`Kind::Plain`]) or the opening of one on an empty leaf ([`Kind::Create`]);
+//! 1. deposits: credits into accounts that exist ([`Kind::Deposit`]) and
+//!    openings of new ones on empty leaves ([`Kind::Opening`]);
 //! 2. at most one batch of transfers ([`TransferAir`]);
-//! 3. live single exits, each one update ([`Kind::LiveExit`]).
+//! 3. live single exits ([`Kind::LiveExit`]).
+//!
+//! The first and third are lists: one [`MultiAir`] proof covers every update
+//! of its kind, and binds the list by a digest L1 recomputes.
 //!
 //! L1 checks that the roots chain from its committed root to the batch's new
-//! one, and reads the money that has to move from the public values: what the
-//! deposits credit, what the exits debit, and the transfer fees.
+//! one, and reads the money that has to move from the lists and the public
+//! values: what the deposits credit, what the exits debit, and the transfer fees.
 //!
 //! Every segment proof carries the batch's payout hash as nine more public
 //! values, through [`Bound`]. No constraint reads them; the transcript absorbs
@@ -19,11 +22,11 @@
 //! (section 25.4).
 
 use p3_air::{Air, AirBuilder, BaseAir};
-use p3_field::PrimeCharacteristicRing;
+use p3_field::{PrimeCharacteristicRing, PrimeField32};
 use p3_matrix::dense::RowMajorMatrix;
 use p3_mersenne_31::Mersenne31 as F;
 use p3_uni_stark::{
-    Proof, prove, prove_with_preprocessed, setup_preprocessed, verify, verify_with_preprocessed,
+    Proof, prove_with_preprocessed, setup_preprocessed, verify_with_preprocessed,
 };
 use qbtc_l2_state::hash::{Digest, Hasher};
 use qbtc_l2_state::keytree::Signer;
@@ -31,8 +34,9 @@ use qbtc_l2_state::limbs::{LIMB_BITS, PKH_LIMBS, pkh_to_limbs};
 use qbtc_l2_state::state::{Account, StateTree, Transfer};
 
 use crate::config::{Config, Fri, config};
+use crate::multi::{self, Kind, MultiAir, Record};
 use crate::transfer::{self, TransferAir};
-use crate::update::{self, Delta, Kind, Update, UpdateAir};
+use crate::update::{Delta, PATH_LEVELS, Update};
 
 /// Any AIR with the payout hash appended to its public values.
 #[derive(Clone, Copy, Debug)]
@@ -87,14 +91,11 @@ pub fn payout_limbs(payouts: &[u8; 32]) -> [F; PKH_LIMBS] {
 /// What one segment does, in the terms L1 needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// A credit into an existing account, sweeping a DEPOSIT ticket.
-    Deposit { index: u32, amount: u64 },
-    /// A DEPOSIT ticket that opens an account.
-    Create { index: u32, amount: u64, auth_root: Digest, owner: [u8; 32] },
+    /// Updates of one kind, proven at `height` rows: DEPOSIT tickets swept into
+    /// existing accounts or opening new ones, or FORCE tickets paid.
+    Updates { kind: Kind, height: usize, records: Vec<Record> },
     /// A batch of transfers proven at `height` rows.
     Transfers { height: usize, total_fees: u64 },
-    /// A FORCE ticket paid: the account's whole balance leaves to its owner.
-    LiveExit { index: u32, amount: u64, old_counter: u32 },
 }
 
 /// One segment: what it claims, the roots it moves between, and its proof.
@@ -116,8 +117,14 @@ pub enum Reject {
     WrongEnd,
     /// A segment's proof does not verify against what it claims.
     Proof(usize),
-    /// An amount does not fit two thirty-bit limbs.
-    Amount(usize),
+    /// A segment's list is empty, or has an entry of the wrong form: an index
+    /// past the tree, a counter past the field, an amount past two thirty-bit
+    /// limbs, or an account identity where the kind has none or the reverse.
+    /// The circuit sees field elements, so L1 has to refuse these before it
+    /// folds them, or two lists could share a digest.
+    Record(usize),
+    /// A height L1 holds no key for.
+    Height(usize),
     /// An opening names the all-zero owner, which no key hashes to.
     ZeroOwner(usize),
     /// Nothing to do.
@@ -136,13 +143,30 @@ pub struct Summary {
 
 fn phase(step: &Step) -> u8 {
     match step {
-        Step::Deposit { .. } | Step::Create { .. } => 0,
+        Step::Updates { kind: Kind::Deposit | Kind::Opening, .. } => 0,
         Step::Transfers { .. } => 1,
-        Step::LiveExit { .. } => 2,
+        Step::Updates { kind: Kind::LiveExit, .. } => 2,
     }
 }
 
 const AMOUNT_MAX: u64 = (1 << (2 * LIMB_BITS)) - 1;
+
+/// Trace heights L1 keeps a key for, as logarithms.
+pub const TRANSFER_HEIGHTS: core::ops::RangeInclusive<u32> = 10..=20;
+pub const UPDATE_HEIGHTS: core::ops::RangeInclusive<u32> = 7..=16;
+
+fn accepted(height: usize, range: core::ops::RangeInclusive<u32>) -> bool {
+    height.is_power_of_two() && range.contains(&height.trailing_zeros())
+}
+
+/// Whether a record means the same thing to L1 and to the circuit.
+fn well_formed(kind: Kind, r: &Record) -> bool {
+    r.index < 1 << PATH_LEVELS
+        && r.old_counter < F::ORDER_U32
+        && r.amount <= AMOUNT_MAX
+        && r.opened.is_some() == (kind == Kind::Opening)
+        && (kind == Kind::LiveExit || r.old_counter == 0)
+}
 
 fn bound_public(mut public: Vec<F>, payouts: &[u8; 32]) -> Vec<F> {
     public.extend_from_slice(&payout_limbs(payouts));
@@ -152,14 +176,8 @@ fn bound_public(mut public: Vec<F>, payouts: &[u8; 32]) -> Vec<F> {
 /// The public values a segment's proof has to verify against.
 pub fn segment_public(step: &Step, old_root: Digest, new_root: Digest, payouts: &[u8; 32]) -> Vec<F> {
     let public = match step {
-        Step::Deposit { index, amount } => update::public_values(
-            old_root,
-            new_root,
-            &Delta { credit: *amount, debit: 0, counter_step: 0 },
-            *index,
-        ),
-        Step::Create { index, amount, auth_root, owner } => {
-            update::create_public_values(old_root, new_root, *amount, *index, auth_root, owner)
+        Step::Updates { records, .. } => {
+            multi::public_values(old_root, new_root, multi::records_digest(&Hasher::new(), records))
         }
         Step::Transfers { total_fees, .. } => {
             let mut out = old_root.to_vec();
@@ -168,11 +186,23 @@ pub fn segment_public(step: &Step, old_root: Digest, new_root: Digest, payouts: 
             out.push(F::from_u64(total_fees >> LIMB_BITS));
             out
         }
-        Step::LiveExit { index, amount, old_counter } => {
-            update::live_exit_public_values(old_root, new_root, *amount, *index, *old_counter)
-        }
     };
     bound_public(public, payouts)
+}
+
+/// L1 holds one preprocessed commitment per kind and accepted height; here it
+/// is recomputed. A macro because the bounds uni-stark puts on an AIR differ
+/// between debug and release builds.
+macro_rules! verifies {
+    ($air:expr, $height:expr, $proof:expr, $public:expr) => {{
+        let (cfg, air) = (config(Fri::default()), $air);
+        match setup_preprocessed(&cfg, &air, $height.trailing_zeros() as usize).ok().flatten() {
+            Some((_, vk)) => {
+                verify_with_preprocessed(&cfg, &air, $proof, $public, Some(&vk)).is_ok()
+            }
+            None => false,
+        }
+    }};
 }
 
 /// Check a batch the way L1 would, from its committed root.
@@ -185,7 +215,6 @@ pub fn verify_batch(
     if segments.is_empty() {
         return Err(Reject::Empty);
     }
-    let cfg = config(Fri::default());
     let mut summary = Summary::default();
     let mut at = committed_root;
     let mut last_phase = 0u8;
@@ -200,42 +229,52 @@ pub fn verify_batch(
         if seg.old_root != at {
             return Err(Reject::Broken(i));
         }
-        let public = segment_public(&seg.step, seg.old_root, seg.new_root, payouts);
-        let ok = match &seg.step {
-            Step::Deposit { amount, .. } | Step::Create { amount, .. } | Step::LiveExit { amount, .. }
-                if *amount > AMOUNT_MAX =>
-            {
-                return Err(Reject::Amount(i));
-            }
-            Step::Create { owner, .. } if *owner == [0u8; 32] => return Err(Reject::ZeroOwner(i)),
-            Step::Deposit { .. } => verify(&cfg, &Bound(UpdateAir::of(Kind::Plain)), &seg.proof, &public).is_ok(),
-            Step::Create { .. } => verify(&cfg, &Bound(UpdateAir::of(Kind::Create)), &seg.proof, &public).is_ok(),
-            Step::LiveExit { .. } => {
-                verify(&cfg, &Bound(UpdateAir::of(Kind::LiveExit)), &seg.proof, &public).is_ok()
+        // The cheap checks first: a proof costs a setup and a verification.
+        match &seg.step {
+            Step::Updates { kind, height, records } => {
+                if !accepted(*height, UPDATE_HEIGHTS) {
+                    return Err(Reject::Height(i));
+                }
+                if records.is_empty()
+                    || records.len() > MultiAir::with_height(*kind, *height).slots()
+                    || !records.iter().all(|r| well_formed(*kind, r))
+                {
+                    return Err(Reject::Record(i));
+                }
+                if records.iter().any(|r| matches!(r.opened, Some((_, owner)) if owner == [0; 32])) {
+                    return Err(Reject::ZeroOwner(i));
+                }
             }
             Step::Transfers { height, .. } => {
-                // L1 holds one preprocessed commitment per accepted height.
-                if !(10..=20).contains(&height.trailing_zeros()) || !height.is_power_of_two() {
-                    false
-                } else {
-                    let air = Bound(TransferAir::with_height(*height));
-                    match setup_preprocessed(&cfg, &air, height.trailing_zeros() as usize).ok().flatten() {
-                        Some((_, vk)) => verify_with_preprocessed(&cfg, &air, &seg.proof, &public, Some(&vk)).is_ok(),
-                        None => false,
-                    }
+                if !accepted(*height, TRANSFER_HEIGHTS) {
+                    return Err(Reject::Height(i));
                 }
+            }
+        }
+        let public = segment_public(&seg.step, seg.old_root, seg.new_root, payouts);
+        let ok = match &seg.step {
+            Step::Updates { kind, height, .. } => {
+                verifies!(Bound(MultiAir::with_height(*kind, *height)), height, &seg.proof, &public)
+            }
+            Step::Transfers { height, .. } => {
+                verifies!(Bound(TransferAir::with_height(*height)), height, &seg.proof, &public)
             }
         };
         if !ok {
             return Err(Reject::Proof(i));
         }
         match &seg.step {
-            Step::Deposit { amount, .. } | Step::Create { amount, .. } => summary.deposits += amount,
-            Step::Transfers { total_fees, .. } => summary.fees += total_fees,
-            Step::LiveExit { index, amount, old_counter } => {
-                summary.exits += amount;
-                summary.paid.push((*index, *amount, *old_counter));
+            Step::Updates { kind, records, .. } => {
+                for r in records {
+                    if *kind == Kind::LiveExit {
+                        summary.exits += r.amount;
+                        summary.paid.push((r.index, r.amount, r.old_counter));
+                    } else {
+                        summary.deposits += r.amount;
+                    }
+                }
             }
+            Step::Transfers { total_fees, .. } => summary.fees += total_fees,
         }
         at = seg.new_root;
     }
@@ -247,52 +286,107 @@ pub fn verify_batch(
 
 // --- the prover's side -------------------------------------------------------
 
-fn prove_update(kind: Kind, update: &Update, step: Step, tree: &mut StateTree, h: &Hasher, payouts: &[u8; 32]) -> Segment {
+/// Prove at a height. A macro for the reason `verifies` is one.
+macro_rules! prove_at {
+    ($air:expr, $height:expr, $trace:expr, $public:expr) => {{
+        let (cfg, air) = (config(Fri::default()), $air);
+        let (pd, _) = setup_preprocessed(&cfg, &air, $height.trailing_zeros() as usize)
+            .expect("preprocessing failed")
+            .expect("the AIR has preprocessed columns");
+        prove_with_preprocessed(&cfg, &air, $trace, $public, Some(&pd)).expect("proving failed")
+    }};
+}
+
+/// Apply a list of updates of one kind to the tree and prove them together.
+/// `write` gives the new account and its record from the old one.
+fn prove_updates<T>(
+    tree: &mut StateTree,
+    h: &Hasher,
+    kind: Kind,
+    items: &[T],
+    payouts: &[u8; 32],
+    write: impl Fn(&T, &dyn Fn(u32) -> Account) -> (Account, Record),
+) -> Segment {
     let old_root = tree.root();
-    let (trace, _, _) = update::generate_trace(update);
-    tree.set(h, update.index, update.new);
-    let new_root = tree.root();
+    let mut updates = Vec::with_capacity(items.len());
+    let mut records = Vec::with_capacity(items.len());
+    for item in items {
+        let (new, record) = write(item, &|index| tree.account(index));
+        let delta = if kind == Kind::LiveExit {
+            Delta { credit: 0, debit: record.amount, counter_step: 1 }
+        } else {
+            Delta { credit: record.amount, debit: 0, counter_step: 0 }
+        };
+        updates.push(Update::read(tree, record.index, new, delta));
+        tree.set(h, record.index, new);
+        records.push(record);
+    }
+    let air = MultiAir::new(kind, items.len());
+    let (trace, new_root, _) = multi::generate_trace(&air, old_root, &updates);
+    assert_eq!(new_root, tree.root(), "the trace and the tree disagree");
+    let height = air.height();
+    let step = Step::Updates { kind, height, records };
     let public = segment_public(&step, old_root, new_root, payouts);
-    let cfg = config(Fri::default());
-    let proof = prove(&cfg, &Bound(UpdateAir::of(kind)), trace, &public).expect("proving an update failed");
+    let proof = prove_at!(Bound(air), height, trace, &public);
     Segment { step, old_root, new_root, proof }
 }
 
-/// Credit `amount` into the existing account at `index`.
-pub fn prove_deposit(tree: &mut StateTree, h: &Hasher, index: u32, amount: u64, payouts: &[u8; 32]) -> Segment {
-    let mut new = tree.account(index);
-    new.balance += amount;
-    let delta = Delta { credit: amount, debit: 0, counter_step: 0 };
-    let update = Update::read(tree, index, new, delta);
-    prove_update(Kind::Plain, &update, Step::Deposit { index, amount }, tree, h, payouts)
-}
-
-/// Open an account at the empty leaf `index`.
-pub fn prove_create(
+/// Credit each amount into the existing account at its index.
+pub fn prove_deposits(
     tree: &mut StateTree,
     h: &Hasher,
-    index: u32,
-    amount: u64,
-    auth_root: Digest,
-    owner: [u8; 32],
+    deposits: &[(u32, u64)],
     payouts: &[u8; 32],
 ) -> Segment {
-    let new = Account { balance: amount, leaf_counter: 0, l2_auth_root: auth_root, l1_owner_pkh: owner };
-    let delta = Delta { credit: amount, debit: 0, counter_step: 0 };
-    let update = Update::read(tree, index, new, delta);
-    prove_update(Kind::Create, &update, Step::Create { index, amount, auth_root, owner }, tree, h, payouts)
+    prove_updates(tree, h, Kind::Deposit, deposits, payouts, |&(index, amount), account| {
+        let mut new = account(index);
+        new.balance += amount;
+        (new, Record { index, amount, old_counter: 0, opened: None })
+    })
 }
 
-/// Pay out the whole balance of the account at `index`.
-pub fn prove_live_exit(tree: &mut StateTree, h: &Hasher, index: u32, payouts: &[u8; 32]) -> Segment {
-    let old = tree.account(index);
-    let mut new = old;
-    new.balance = 0;
-    new.leaf_counter += 1;
-    let delta = Delta { credit: 0, debit: old.balance, counter_step: 1 };
-    let update = Update::read(tree, index, new, delta);
-    let step = Step::LiveExit { index, amount: old.balance, old_counter: old.leaf_counter };
-    prove_update(Kind::LiveExit, &update, step, tree, h, payouts)
+/// One account to open.
+#[derive(Clone, Debug)]
+pub struct Opening {
+    pub index: u32,
+    pub amount: u64,
+    pub auth_root: Digest,
+    pub owner: [u8; 32],
+}
+
+/// Open each account at its empty leaf.
+pub fn prove_openings(
+    tree: &mut StateTree,
+    h: &Hasher,
+    openings: &[Opening],
+    payouts: &[u8; 32],
+) -> Segment {
+    prove_updates(tree, h, Kind::Opening, openings, payouts, |o, _| {
+        let new = Account {
+            balance: o.amount,
+            leaf_counter: 0,
+            l2_auth_root: o.auth_root,
+            l1_owner_pkh: o.owner,
+        };
+        let opened = Some((o.auth_root, o.owner));
+        (new, Record { index: o.index, amount: o.amount, old_counter: 0, opened })
+    })
+}
+
+/// Pay out the whole balance of each account.
+pub fn prove_live_exits(
+    tree: &mut StateTree,
+    h: &Hasher,
+    indices: &[u32],
+    payouts: &[u8; 32],
+) -> Segment {
+    prove_updates(tree, h, Kind::LiveExit, indices, payouts, |&index, account| {
+        let old = account(index);
+        let mut new = old;
+        new.balance = 0;
+        new.leaf_counter += 1;
+        (new, Record { index, amount: old.balance, old_counter: old.leaf_counter, opened: None })
+    })
 }
 
 /// Prove a batch of transfers at the smallest accepted height.
@@ -310,11 +404,6 @@ pub fn prove_transfers(
     let trace = transfer::generate_trace_at(&witnesses, height);
     let step = Step::Transfers { height, total_fees };
     let public = segment_public(&step, old_root, new_root, payouts);
-    let cfg = config(Fri::default());
-    let air = Bound(TransferAir::with_height(height));
-    let (pd, _) = setup_preprocessed(&cfg, &air, height.trailing_zeros() as usize)
-        .expect("preprocessing failed")
-        .expect("the transfer AIR has preprocessed columns");
-    let proof = prove_with_preprocessed(&cfg, &air, trace, &public, Some(&pd)).expect("proving transfers failed");
+    let proof = prove_at!(Bound(TransferAir::with_height(height)), height, trace, &public);
     Segment { step, old_root, new_root, proof }
 }
