@@ -1300,10 +1300,13 @@ L1 custody uses two sentinel key hashes:
 No ML-DSA key hashes to either, so on today's rules a sentinel output can
 never be spent through the primary path. It falls through to the recovery
 branch, and that is the trap. The natural place for a 32-byte commitment in
-the TXID is `recovery.recovery_hash`, but a commitment to public data, such
-as a state root, has a public preimage. If `recovery_delay` were small, then
-4,320 blocks after any pool output was created anyone could put that
-preimage in `witness.public_key` and spend the pool through recovery.
+the TXID is `recovery.recovery_hash`, which is where the hash of a recovery
+key goes. The recovery branch wants a key hashing to it and a signature by
+that key, so the public preimage of an honest commitment does not open it.
+But whoever makes a sentinel output could put the hash of their own key there
+instead, and with a small `recovery_delay` take the output 4,320 blocks
+later. Earlier drafts said the preimage alone was enough; the node also
+checks the signature.
 
 So every sentinel output carries
 
@@ -1845,6 +1848,28 @@ One update alone costs about 13 KB more than the single-update circuit did.
 From two on the list is smaller.
 
 `batch.rs` accepts heights `7..=16` for updates, settled in 25.10.
+
+## 29. The L1 patch, first piece
+
+`src/l2.rs` in a branch of quantum-btc holds the transaction format of 25.2 to
+25.4 and nothing else: the two custody key hashes, the envelope, the ticket
+preimages, the pool commitment and the payout hash. `L2_ACTIVATION_HEIGHT` is
+unscheduled and no consensus code calls the module.
+
+What the format settles beyond section 25:
+
+- Integers are little-endian and every ticket field has a fixed width, 149
+  bytes for a deposit and 80 for a forced exit. Tags are padded to eight
+  bytes. A preimage has one encoding: a deposit to an existing account carries
+  zeros where the owner and the key tree root would be, and a reader refuses
+  anything else.
+- The kind byte is 0 to 5 in the order of the table in 25.3, and the envelope
+  version is 1.
+- An envelope is recognised only when there is exactly one witness more than
+  inputs. Any other surplus stays an ignored surplus, as today.
+- An index past 2^30, a counter or a key tree root element past the field's
+  order, and a new account with the all-zero owner are refused when the ticket
+  is read, before any proof sees them.
 
 ## What is still missing
 
