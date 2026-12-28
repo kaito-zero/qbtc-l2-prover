@@ -1871,6 +1871,33 @@ What the format settles beyond section 25:
   order, and a new account with the all-zero owner are refused when the ticket
   is read, before any proof sees them.
 
+## 30. The L1 patch, second piece
+
+`src/l2/state.rs` holds the state of 25.6, and `storage.rs` writes, undoes and
+loads it. No consensus rule calls it yet.
+
+- A block works on a copy, which replaces the state only if the whole block is
+  valid. What a block changed travels in the UTXO undo log, in a field that
+  serialization skips, so `ApplyBlock`, `DisconnectBlock`, both commit paths
+  and `rollback_chain` carry it without a new parameter and the `UNDO_`
+  records keep their bytes.
+- 25.6 has the pages to write come from the union of the undo entries, read
+  from the final state. Instead each change holds the values after the block
+  too, as pointers, and the blocks of a batch are written in order. The result
+  on disk is the same and it does not depend on which snapshot the caller took.
+- A forced exit may be answered up to and including block `mined + 2,016`. The
+  L2 freezes at the start of the next one, before its transactions.
+- A root that only existed inside a block, between two chained batches, never
+  enters the window.
+- The window is pruned only when a root is added, so an idle L2 writes nothing.
+- A damaged `L2M_`, `L2P_` or `L2U_` record stops the node with a message to
+  rescan, rather than being skipped.
+
+The storage test drives commits, batches, rollbacks and a second branch, and
+restarts after each to compare the disk with memory. Rescan is only covered as
+far as which keys it wipes; replaying L2 blocks can be tested once the rules
+exist.
+
 ## What is still missing
 
 Recursion, which section 17 made the quantified case for.
