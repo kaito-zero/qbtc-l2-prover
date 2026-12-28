@@ -126,6 +126,20 @@ fn the_chain_cannot_be_cut_reordered_or_redirected() {
     assert_eq!(verify_batch(committed, end, &PAYOUTS, &moved).unwrap_err(), Reject::Broken(0));
 }
 
+/// The fee total goes into the proof as two limbs. A total whose upper limb is
+/// larger by the field's order gives the same public values.
+#[test]
+fn a_fee_total_that_aliases_in_the_field_is_refused() {
+    let mut w = world();
+    let old = w.tree.root();
+    let t = Transfer { sender_id: A, recipient_id: B, amount: 10, fee: 50, nonce: 0 };
+    let mut seg = prove_transfers(&mut w.tree, &w.h, &[(&w.sk_a, t)], &PAYOUTS);
+    let new = w.tree.root();
+    let Step::Transfers { total_fees, .. } = &mut seg.step else { unreachable!() };
+    *total_fees += ((1u64 << 31) - 1) << 30;
+    assert_eq!(verify_batch(old, new, &PAYOUTS, &[seg]), Err(Reject::Fees(0)));
+}
+
 #[test]
 fn an_exit_before_a_deposit_is_refused_even_when_the_roots_chain() {
     // Proven in this order, so every root lines up; only the order is wrong.

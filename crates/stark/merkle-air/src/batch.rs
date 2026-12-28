@@ -25,9 +25,7 @@ use p3_air::{Air, AirBuilder, BaseAir};
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
 use p3_matrix::dense::RowMajorMatrix;
 use p3_mersenne_31::Mersenne31 as F;
-use p3_uni_stark::{
-    Proof, prove_with_preprocessed, setup_preprocessed, verify_with_preprocessed,
-};
+use p3_uni_stark::{Proof, prove_with_preprocessed, setup_preprocessed};
 use qbtc_l2_state::hash::{Digest, Hasher};
 use qbtc_l2_state::keytree::Signer;
 use qbtc_l2_state::limbs::{LIMB_BITS, PKH_LIMBS, pkh_to_limbs};
@@ -37,6 +35,7 @@ use crate::config::{Config, Fri, config};
 use crate::multi::{self, Kind, MultiAir, Record};
 use crate::transfer::{self, TransferAir};
 use crate::update::{Delta, PATH_LEVELS, Update};
+use crate::verifier::{Circuit, check_proof};
 
 /// Any AIR with the payout hash appended to its public values.
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +126,11 @@ pub enum Reject {
     Height(usize),
     /// An opening names the all-zero owner, which no key hashes to.
     ZeroOwner(usize),
+    /// The fee total is past two thirty-bit limbs, so it could stand for a
+    /// smaller one in the field.
+    Fees(usize),
+    /// The amounts add up to more than fits.
+    Overflow,
     /// Nothing to do.
     Empty,
 }
@@ -190,19 +194,9 @@ pub fn segment_public(step: &Step, old_root: Digest, new_root: Digest, payouts: 
     bound_public(public, payouts)
 }
 
-/// L1 holds one preprocessed commitment per kind and accepted height; here it
-/// is recomputed. A macro because the bounds uni-stark puts on an AIR differ
-/// between debug and release builds.
-macro_rules! verifies {
-    ($air:expr, $height:expr, $proof:expr, $public:expr) => {{
-        let (cfg, air) = (config(Fri::default()), $air);
-        match setup_preprocessed(&cfg, &air, $height.trailing_zeros() as usize).ok().flatten() {
-            Some((_, vk)) => {
-                verify_with_preprocessed(&cfg, &air, $proof, $public, Some(&vk)).is_ok()
-            }
-            None => false,
-        }
-    }};
+fn add(total: &mut u64, amount: u64) -> Result<(), Reject> {
+    *total = total.checked_add(amount).ok_or(Reject::Overflow)?;
+    Ok(())
 }
 
 /// Check a batch the way L1 would, from its committed root.
@@ -229,7 +223,7 @@ pub fn verify_batch(
         if seg.old_root != at {
             return Err(Reject::Broken(i));
         }
-        // The cheap checks first: a proof costs a setup and a verification.
+        // The cheap checks first.
         match &seg.step {
             Step::Updates { kind, height, records } => {
                 if !accepted(*height, UPDATE_HEIGHTS) {
@@ -245,19 +239,25 @@ pub fn verify_batch(
                     return Err(Reject::ZeroOwner(i));
                 }
             }
-            Step::Transfers { height, .. } => {
+            Step::Transfers { height, total_fees } => {
                 if !accepted(*height, TRANSFER_HEIGHTS) {
                     return Err(Reject::Height(i));
+                }
+                if *total_fees > AMOUNT_MAX {
+                    return Err(Reject::Fees(i));
                 }
             }
         }
         let public = segment_public(&seg.step, seg.old_root, seg.new_root, payouts);
         let ok = match &seg.step {
             Step::Updates { kind, height, .. } => {
-                verifies!(Bound(MultiAir::with_height(*kind, *height)), height, &seg.proof, &public)
+                let air = Bound(MultiAir::with_height(*kind, *height));
+                let circuit = Circuit::Updates(*kind);
+                check_proof!(circuit, air, height.trailing_zeros(), &seg.proof, &public)
             }
             Step::Transfers { height, .. } => {
-                verifies!(Bound(TransferAir::with_height(*height)), height, &seg.proof, &public)
+                let air = Bound(TransferAir::with_height(*height));
+                check_proof!(Circuit::Transfer, air, height.trailing_zeros(), &seg.proof, &public)
             }
         };
         if !ok {
@@ -267,14 +267,14 @@ pub fn verify_batch(
             Step::Updates { kind, records, .. } => {
                 for r in records {
                     if *kind == Kind::LiveExit {
-                        summary.exits += r.amount;
+                        add(&mut summary.exits, r.amount)?;
                         summary.paid.push((r.index, r.amount, r.old_counter));
                     } else {
-                        summary.deposits += r.amount;
+                        add(&mut summary.deposits, r.amount)?;
                     }
                 }
             }
-            Step::Transfers { total_fees, .. } => summary.fees += total_fees,
+            Step::Transfers { total_fees, .. } => add(&mut summary.fees, *total_fees)?,
         }
         at = seg.new_root;
     }
@@ -286,7 +286,7 @@ pub fn verify_batch(
 
 // --- the prover's side -------------------------------------------------------
 
-/// Prove at a height. A macro for the reason `verifies` is one.
+/// Prove at a height. A macro for the reason `check_proof` is one.
 macro_rules! prove_at {
     ($air:expr, $height:expr, $trace:expr, $public:expr) => {{
         let (cfg, air) = (config(Fri::default()), $air);
@@ -406,4 +406,18 @@ pub fn prove_transfers(
     let public = segment_public(&step, old_root, new_root, payouts);
     let proof = prove_at!(Bound(TransferAir::with_height(height)), height, trace, &public);
     Segment { step, old_root, new_root, proof }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The state here refuses balances past the supply, so no batch it builds
+    /// gets this far. Another prover's could: amounts are only held to two limbs.
+    #[test]
+    fn a_sum_that_overflows_is_refused() {
+        let mut total = u64::MAX - AMOUNT_MAX;
+        assert_eq!(add(&mut total, AMOUNT_MAX), Ok(()));
+        assert_eq!(add(&mut total, 1), Err(Reject::Overflow));
+    }
 }

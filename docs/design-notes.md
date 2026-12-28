@@ -1898,6 +1898,64 @@ restarts after each to compare the disk with memory. Rescan is only covered as
 far as which keys it wipes; replaying L2 blocks can be tested once the rules
 exist.
 
+## 31. The L1 patch, third piece
+
+The node links the verifier and reads the payloads that carry proofs. No
+consensus rule calls it yet. In this repository `verifier.rs` is the side L1
+runs; in the node `src/l2/proof.rs` reads and writes the payloads.
+
+### Verifying keys
+
+A key is a commitment to the preprocessed trace of one circuit at one height.
+Until now the code here rebuilt it for every proof. That does not carry over to
+a node: the transfer key takes 0.9 s at 2^14, 5 s at 2^16 and 52 s with 3.8 GB
+of memory at 2^19, and 2^20 did not fit in 7 GB without swap. The 52 keys L1
+accepts ship as `keys.bin`, 13,625 bytes. The `keys` tool writes the file, a
+test rebuilds the keys up to 2^12 on every run, and an ignored test rebuilds
+all of them. Jack should run that one, or the tool, before activation, since a
+wrong key is a wrong circuit.
+
+### Untrusted bytes
+
+- A proof is at most 256 KB, and has to encode back to the bytes it was read
+  from. The field's decoder already refuses non-canonical elements.
+- Counts are checked against the bytes that are left before anything is
+  allocated, and a batch holds at most 16 proofs.
+- The verifier returns errors on bad input. A panic is caught as well and
+  counts as a refusal. In about 6,500 damaged proofs, 5,354 of which still
+  decoded, none panicked.
+- `verify_batch` now refuses a fee total past two limbs, and adds with a check
+  for overflow. The first could have stood for a smaller total in the field.
+  The pool equation would have refused it, because the difference is far more
+  than the supply, but a check should not lean on a later one.
+
+### Payloads
+
+Integers are little-endian, a root is eight canonical elements, and a proof is
+its length in four bytes and then its bytes.
+
+| kind | payload |
+|---|---|
+| FORCE | root, exit record, refund key hash, proof |
+| EXODUS | count, exit records sorted by index without repeats, proof |
+| BATCH | step count, steps, and optionally the moved accounts |
+
+An exit record is index, balance, counter and owner, 48 bytes. A step is its
+type (0 deposits, 1 openings, 2 transfers, 3 live exits), its height, its new
+root, then its records or its fee total, then its proof. A step's old root is
+not written: it is the one before.
+
+Two choices the earlier sections left open:
+
+- The proof that a FORCE ticket is stale (25.4) is always against the root the
+  batch ends at. Counters never go back, so one root serves for every ticket,
+  and one proof covers them all.
+- A batch may carry that proof and no step. A ticket can be filed under a root
+  from before its account's last transfer, so it can be stale from the start.
+  If nothing else happens on the L2, the sequencer still has to be able to
+  answer it, or the L2 would freeze for nothing. No step proof binds the
+  payouts of such a batch, so whoever publishes it first gets the bond.
+
 ## What is still missing
 
 Recursion, which section 17 made the quantified case for.

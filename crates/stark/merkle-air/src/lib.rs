@@ -13,6 +13,8 @@
 //! - [`canonical`] is the gadget for splitting a digest element into the thirty
 //!   bits the message uses and the bit above them.
 //!
+//! [`verifier`] is the side L1 runs, from bytes and stored keys.
+//!
 //! They all spend one width-16 Poseidon2 permutation a row and differ only in
 //! the columns around it, which [`perm`] holds.
 
@@ -25,3 +27,7 @@ pub mod multi;
 pub mod perm;
 pub mod transfer;
 pub mod update;
+pub mod verifier;
+
+// L1 needs the state's types to call the verifier, at the same version.
+pub use qbtc_l2_state;

@@ -18,4 +18,3 @@ path = "src/lib.rs"
 p3-field.workspace = true
 p3-mersenne-31.workspace = true
 p3-symmetric.workspace = true
-rand.workspace = true

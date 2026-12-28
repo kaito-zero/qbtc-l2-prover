@@ -22,22 +22,43 @@ p3-mersenne-31.workspace = true
 p3-poseidon2.workspace = true
 p3-symmetric.workspace = true
 p3-uni-stark.workspace = true
-clap.workspace = true
+clap = { workspace = true, optional = true }
 postcard.workspace = true
+
+[dev-dependencies]
 rand.workspace = true
+
+# The command line tools. L1 links the library without them.
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
 
 [[bin]]
 name = "exit-proof"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "chain-proof"
 path = "src/bin/chain-proof.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "update-proof"
 path = "src/bin/update-proof.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "transfer-proof"
 path = "src/bin/transfer-proof.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "multi-proof"
+path = "src/bin/multi-proof.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "keys"
+path = "src/bin/keys.rs"
+required-features = ["cli"]

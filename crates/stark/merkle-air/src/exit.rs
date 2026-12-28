@@ -626,7 +626,7 @@ fn build(
         let start = row * WIDTH_COLS;
         let cells = &mut values[start..start + WIDTH_COLS];
         cells[ACC..ACC + DIGEST].copy_from_slice(&acc);
-        perm::fill(cells, PERM, [F::ZERO; WIDTH]);
+        let _ = perm::fill(cells, PERM, [F::ZERO; WIDTH]);
     }
 
     (RowMajorMatrix::new(values, WIDTH_COLS), acc)
