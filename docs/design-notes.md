@@ -1682,6 +1682,8 @@ since 25.4. Section 27 describes what was built; in short:
 2. An opening's index is the next unused one, and L1 requires it.
 3. The multi-slot update circuit goes into v1 before the verifying keys are
    frozen. It is built: section 28.
+4. MultiAir heights are `7..=16`, up to 1,008 deposits or live exits, or 992
+   openings, in one proof.
 
 ## 26. The owner's last four limbs were not held
 
@@ -1842,8 +1844,7 @@ stores its keys does not pay that part.
 One update alone costs about 13 KB more than the single-update circuit did.
 From two on the list is smaller.
 
-`batch.rs` accepts heights `7..=16` for updates. That range is a proposal, not
-yet settled for L1.
+`batch.rs` accepts heights `7..=16` for updates, settled in 25.10.
 
 ## What is still missing
 
