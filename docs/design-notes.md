@@ -2046,6 +2046,48 @@ largest batches lose a little: 98 transfers instead of 99 at 2^16 and 1,583
 instead of 1,586 at 2^20. The eleven transfer keys in `keys.bin` are new and the
 other 41 are unchanged.
 
+## 34. The L1 patch, fifth piece
+
+The mempool, the relay and the RPC, as 25.5 planned them, with these
+differences.
+
+- The proofs run outside the UTXO actor. 25.5 had the actor verify them, which
+  would hold up the chain for as long as they take. `src/l2/pool.rs` asks the
+  actor whether the transaction fits the chain, checks the fee, verifies the
+  signatures and proofs on a blocking thread, two transactions at a time, and
+  then asks the actor again.
+- The parts have to say together what a block would say. The test chain now runs
+  every transaction it mines or refuses through the mempool's checks too. That
+  found a hole while it was being written: with the signatures checked apart, a
+  valid signature by a key that does not own the input would have been let into
+  the mempool. Blocks were never affected.
+- A peer is penalised for a transaction that cannot be read or whose signature or
+  proof is wrong, and for nothing else.
+- Every new tip is followed by a reconciliation before the next template is
+  built: a block from a peer or from the miner, an orphan cascade, a tie-break, a
+  deep reorganisation and `/api/submit_block`. A transaction that was on its way
+  in while the tip moved is checked once more after it is in the pool.
+- Two transactions can exclude each other without sharing an input: two forced
+  exits of one account, or two starts of the L2. The mempool keeps both and a
+  template takes one.
+- An ordinary transaction that creates or spends a custody output is refused by
+  the mempool at every height, before the activation too, since the money would
+  be lost.
+- `sendrawtransaction` and `decoderawtransaction` read up to 4,434,464 bytes.
+  Dust is allowed only where the rules dictate the amount.
+- `signrawtransactionwithwallet` keeps the envelope, leaves custody inputs
+  unsigned and signs a refund with the key its ticket names.
+- `getl2info` returns the committed root, the batch number, the next unused
+  index, the pool, open forced exits and recent roots. `getl2claimed` says which
+  accounts were already paid after a freeze.
+
+Not covered by a test: the calls in `main.rs`, which need several running nodes.
+That is the sixth piece.
+
+One limit to keep in mind for v1: the mempool has no replacement, so the first
+valid batch a node sees holds the pool output until it is mined or dropped, even
+if its fee is low.
+
 ## What is still missing
 
 Recursion, which section 17 made the quantified case for.
