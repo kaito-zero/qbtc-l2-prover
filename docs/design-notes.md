@@ -1956,6 +1956,54 @@ Two choices the earlier sections left open:
   answer it, or the L2 would freeze for nothing. No step proof binds the
   payouts of such a batch, so whoever publishes it first gets the bond.
 
+## 32. The L1 patch, fourth piece
+
+`src/l2/rules.rs` in the node holds the rules for the six kinds, and
+`process_block` calls it from `L2_ACTIVATION_HEIGHT`, which is still not
+scheduled. The rules that depend on the chain run first, then the signatures,
+then the proofs. One test takes an L2 from genesis through deposits, a transfer,
+a forced exit, a stale one, a freeze and the last exit, tries to cheat at each
+step, and then disconnects every block and compares the state.
+
+What this changes in the format of sections 25 and 31:
+
+- The payload of a DEPOSIT is the ticket's preimage without its last field. That
+  field is the hash of the envelope, and the envelope cannot contain it.
+- BATCH and EXODUS start with the root they were proven against. Whether the
+  proofs hold then depends on the transaction alone, so the result can be
+  cached, and a batch that came too late can be told from an invalid one.
+- A BATCH lists the preimages of the tickets it sweeps, in the order of its
+  inputs. Deposits, openings, live exits and moved accounts have to come in the
+  same order as their tickets.
+- A paid FORCE ticket makes two outputs, the balance to the owner and the bond
+  to the refund key, in ticket order right after the pool.
+- `L2Meta` holds the next unused index. A deposit into an account that is not
+  open yet is refused, both as a ticket and as a step.
+- A deposit's expiry is between the block it is mined in and 4,320 blocks later.
+  It can be swept up to and including that height and refunded after it.
+
+### Two gaps in the transfer circuit
+
+Both come from the same place: a transfer batch publishes its two roots and its
+fee total, and nothing about who was paid.
+
+1. Nothing ties the published data to the proof. L1 stores the data field of a
+   batch without being able to check it. A sequencer can publish wrong data, or
+   none, with a valid proof. Nobody else can then rebuild the tree, and without
+   the tree nobody can prove an exit, before a freeze or after it.
+2. A transfer can credit an account that was never opened. The leaf is then no
+   longer empty, so no opening can use its index, and since indices are opened
+   in order, no account can be opened again. Reproduced: a transfer of 1 satoshi
+   to an unopened index passes `verify_batch`, and the opening of that index
+   after it does not verify.
+
+One change closes both: the transfer circuit folds sender, recipient, amount and
+fee of every transfer into a digest and publishes it, the way section 28 does for
+updates. L1 reads the list from the data field, computes the digest, and checks
+that every recipient is below the next unused index. Everything else a tree is
+built from is already on L1. The transfer keys change with the circuit, so this
+has to happen before activation.
+
 ## What is still missing
 
 Recursion, which section 17 made the quantified case for.
