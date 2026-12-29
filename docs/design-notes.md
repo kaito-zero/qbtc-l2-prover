@@ -2088,6 +2088,37 @@ One limit to keep in mind for v1: the mempool has no replacement, so the first
 valid batch a node sees holds the pool output until it is mined or dropped, even
 if its fee is low.
 
+## 35. The L1 patch, sixth piece
+
+Three nodes on one machine, connected over the real network code, with the
+release build. A driver files transactions at one node and mines at another, and
+after every block compares all three with a state it keeps itself. For the test
+only, the L2 starts at block 5, a forced exit has 12 blocks to be answered, and
+blocks are easy to find. It ran through four times without a difference:
+
+1. genesis, two deposits, and a batch that opens both accounts;
+2. a forced exit filed twice, of which one is mined and the other dropped
+   everywhere;
+3. one batch with a deposit, a transfer and the forced exit's payout;
+4. a stale forced exit, answered with evidence only;
+5. a deposit that expires before it is mined, which leaves every mempool;
+6. a node killed and restarted, and one started with `--rescan`;
+7. two branches: one node mines a forced exit alone while the others mine two
+   blocks without it. It moves to the longer branch, undoes the exit, returns it
+   to its mempool and mines it later;
+8. no answer within the window, the freeze, the last exit and both refunds, mined
+   by the node's own miner;
+9. `--rescan` over the whole chain, frozen state and claims included.
+
+Times on two cores, from the RPC call to the answer: 1 ms for a deposit, 15 to
+17 ms for one exit proof, 50 to 60 ms for a batch of 242 KB with four proofs. The
+other nodes had the transaction after 0.15 to 0.4 s, or about 2.2 s when the
+first request came too early and the relay's retry fetched it.
+
+What it does not cover: nodes that are far apart or hostile, large batches (the
+largest transfer height needs about 67 GB to prove), and mixed versions, since
+the L2 rules are a hard fork.
+
 ## What is still missing
 
 Recursion, which section 17 made the quantified case for.
