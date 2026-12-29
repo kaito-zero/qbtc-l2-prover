@@ -22,7 +22,7 @@
 //! (section 25.4).
 
 use p3_air::{Air, AirBuilder, BaseAir};
-use p3_field::{PrimeCharacteristicRing, PrimeField32};
+use p3_field::PrimeField32;
 use p3_matrix::dense::RowMajorMatrix;
 use p3_mersenne_31::Mersenne31 as F;
 use p3_uni_stark::{Proof, prove_with_preprocessed, setup_preprocessed};
@@ -33,7 +33,7 @@ use qbtc_l2_state::state::{Account, StateTree, Transfer};
 
 use crate::config::{Config, Fri, config};
 use crate::multi::{self, Kind, MultiAir, Record};
-use crate::transfer::{self, TransferAir};
+use crate::transfer::{self, Entry, MAX_MONEY, TransferAir};
 use crate::update::{Delta, PATH_LEVELS, Update};
 use crate::verifier::{Circuit, check_proof};
 
@@ -93,8 +93,8 @@ pub enum Step {
     /// Updates of one kind, proven at `height` rows: DEPOSIT tickets swept into
     /// existing accounts or opening new ones, or FORCE tickets paid.
     Updates { kind: Kind, height: usize, records: Vec<Record> },
-    /// A batch of transfers proven at `height` rows.
-    Transfers { height: usize, total_fees: u64 },
+    /// Transfers in order, proven at `height` rows.
+    Transfers { height: usize, list: Vec<Entry> },
 }
 
 /// One segment: what it claims, the roots it moves between, and its proof.
@@ -120,15 +120,13 @@ pub enum Reject {
     /// past the tree, a counter past the field, an amount past two thirty-bit
     /// limbs, or an account identity where the kind has none or the reverse.
     /// The circuit sees field elements, so L1 has to refuse these before it
-    /// folds them, or two lists could share a digest.
+    /// folds them, or two lists could share a digest. The same holds for the
+    /// list of transfers.
     Record(usize),
     /// A height L1 holds no key for.
     Height(usize),
     /// An opening names the all-zero owner, which no key hashes to.
     ZeroOwner(usize),
-    /// The fee total is past two thirty-bit limbs, so it could stand for a
-    /// smaller one in the field.
-    Fees(usize),
     /// The amounts add up to more than fits.
     Overflow,
     /// Nothing to do.
@@ -183,12 +181,10 @@ pub fn segment_public(step: &Step, old_root: Digest, new_root: Digest, payouts: 
         Step::Updates { records, .. } => {
             multi::public_values(old_root, new_root, multi::records_digest(&Hasher::new(), records))
         }
-        Step::Transfers { total_fees, .. } => {
-            let mut out = old_root.to_vec();
-            out.extend_from_slice(&new_root);
-            out.push(F::from_u64(total_fees & ((1 << LIMB_BITS) - 1)));
-            out.push(F::from_u64(total_fees >> LIMB_BITS));
-            out
+        Step::Transfers { list, .. } => {
+            let fees = list.iter().map(|e| e.fee).sum();
+            let digest = transfer::list_digest(&Hasher::new(), list);
+            transfer::public_values(old_root, new_root, fees, digest)
         }
     };
     bound_public(public, payouts)
@@ -239,12 +235,26 @@ pub fn verify_batch(
                     return Err(Reject::ZeroOwner(i));
                 }
             }
-            Step::Transfers { height, total_fees } => {
+            Step::Transfers { height, list } => {
                 if !accepted(*height, TRANSFER_HEIGHTS) {
                     return Err(Reject::Height(i));
                 }
-                if *total_fees > AMOUNT_MAX {
-                    return Err(Reject::Fees(i));
+                let sane = |e: &Entry| {
+                    e.sender < 1 << PATH_LEVELS
+                        && e.recipient < 1 << PATH_LEVELS
+                        && e.amount <= MAX_MONEY
+                        && e.fee <= MAX_MONEY
+                };
+                if list.is_empty()
+                    || list.len() > TransferAir::with_height(*height).slots()
+                    || !list.iter().all(sane)
+                {
+                    return Err(Reject::Record(i));
+                }
+                let mut fees = 0;
+                list.iter().try_for_each(|e| add(&mut fees, e.fee))?;
+                if fees > MAX_MONEY {
+                    return Err(Reject::Overflow);
                 }
             }
         }
@@ -274,7 +284,9 @@ pub fn verify_batch(
                     }
                 }
             }
-            Step::Transfers { total_fees, .. } => add(&mut summary.fees, *total_fees)?,
+            Step::Transfers { list, .. } => {
+                list.iter().try_for_each(|e| add(&mut summary.fees, e.fee))?;
+            }
         }
         at = seg.new_root;
     }
@@ -399,10 +411,10 @@ pub fn prove_transfers(
     let old_root = tree.root();
     let witnesses: Vec<_> = txs.iter().map(|(s, tx)| transfer::prepare(tree, h, s, tx)).collect();
     let new_root = tree.root();
-    let total_fees = witnesses.iter().map(|w| w.tx.fee).sum();
+    let list = txs.iter().map(|(_, tx)| Entry::from(tx)).collect();
     let height = (witnesses.len() * transfer::ROWS_PER_TRANSFER).next_power_of_two().max(1 << 10);
     let trace = transfer::generate_trace_at(&witnesses, height);
-    let step = Step::Transfers { height, total_fees };
+    let step = Step::Transfers { height, list };
     let public = segment_public(&step, old_root, new_root, payouts);
     let proof = prove_at!(Bound(TransferAir::with_height(height)), height, trace, &public);
     Segment { step, old_root, new_root, proof }

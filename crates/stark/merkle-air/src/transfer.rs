@@ -1,7 +1,6 @@
 //! The transfer circuit.
 //!
-//! One transfer is 661 rows, which is what section 12 of the design notes
-//! counted and what the row budget below spends:
+//! One transfer is 662 rows:
 //!
 //! ```text
 //!     0        the transaction digest
@@ -9,11 +8,12 @@
 //!    65..128   the recipient's
 //!   129..640   the signature
 //!   641..660   the sender's WOTS+ key tree path
+//!   661        the fold into the list of transfers
 //! ```
 //!
 //! The signature runs before the key path so that the public key the chains
 //! fold up to is the input the path's first row reads, one row later. Carrying
-//! it the other way round would cost eight columns on all 661 rows to move a
+//! it the other way round would cost eight columns on every row to move a
 //! digest across a boundary that two adjacent rows already share.
 //!
 //! ## What is proved
@@ -59,15 +59,26 @@
 //! rather than exposed: it is an artefact of doing the updates one after the
 //! other, and nothing outside the circuit should depend on the order.
 //!
+//! ## What is published
+//!
+//! The two roots, the fees, and a digest over the list of transfers: sender,
+//! recipient, amount and fee of each, in order. L1 computes the digest from the
+//! list the batch carries, so the list is the one that was proven. Anyone can
+//! rebuild the state from it, and L1 can see that every recipient exists. The
+//! nonce is left out, since the sender's counter gives it.
+//!
 //! ## Range checks
 //!
-//! Three values are computed rather than published, so the circuit has to bound
-//! them itself: the amount plus the fee, and each account's new balance. The
-//! transfer's own fields are published as data, so L1 bounds those; the circuit
-//! only has to bind them to the digest.
+//! Every value that enters the balance arithmetic is bounded here: the amount,
+//! the fee, their sum, both new balances and the running fee total. L1 bounds
+//! the published fields too, but the circuit does not lean on that.
+//!
+//! The sender's new balance needs both of its limbs checked. A payment of more
+//! than the sender has makes the high limb negative, which in the field is a
+//! large number and not an error.
 //!
 //! The bits go one a row into rows the hashing needs anyway, as in the exit and
-//! update circuits, and 661 rows is far more room than the 153 bits need.
+//! update circuits.
 
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
@@ -122,8 +133,11 @@ pub const RECIPIENT_BASE: usize = SENDER_BASE + UPDATE_ROWS;
 pub const SIGNATURE_BASE: usize = RECIPIENT_BASE + UPDATE_ROWS;
 pub const KEY_PATH_BASE: usize = SIGNATURE_BASE + SIGNATURE_ROWS;
 
+/// The row that folds the transfer into the list, its last.
+pub const FOLD_ROW: usize = KEY_PATH_BASE + KEY_PATH_LEVELS;
+
 /// Rows one transfer occupies.
-pub const ROWS_PER_TRANSFER: usize = KEY_PATH_BASE + KEY_PATH_LEVELS;
+pub const ROWS_PER_TRANSFER: usize = FOLD_ROW + 1;
 
 /// How a chain index and a step index combine into a tweak, so that no two hash
 /// calls in the scheme share an input. Mirrors `Wots::walk`.
@@ -175,7 +189,7 @@ pub const FEES_NEW: usize = ROOM + LIMBS;
 pub const ROOM: usize = RECIPIENT_NEW + LIMBS;
 
 /// The root of the sender's WOTS+ key tree, read off its account leaf on row 1
-/// and reached by the key path on row 660.
+/// and reached by the key path on its last row.
 ///
 /// The only column the authorisation adds. Everything else it needs lives in
 /// columns the update rows use and the signature rows do not.
@@ -203,11 +217,14 @@ pub const RACC: usize = FEES + LIMBS;
 /// constraint cannot index public values by row.
 pub const ROOT: usize = RACC + 1;
 
+/// The digest over the transfers before this one. Batch-level, like [`ROOT`].
+pub const LIST: usize = ROOT + DIGEST;
+
 // --- columns a region uses while it is running ------------------------------
 
 /// The old side's running value: a leaf-hash intermediate, then the digest
 /// climbing the old path. Also the key tree path's running digest.
-pub const OLD: usize = ROOT + DIGEST;
+pub const OLD: usize = LIST + DIGEST;
 
 /// The same for the new side.
 pub const NEW: usize = OLD + DIGEST;
@@ -290,11 +307,6 @@ pub const fn output() -> usize {
     perm::output(PERM)
 }
 
-/// Values the circuit computes and so has to bound itself, in the order their
-/// bits arrive.
-///
-/// The transfer's own fields are published as data, so L1 bounds those; these
-/// three are derived inside the circuit and nothing outside sees them.
 /// The whole supply, as the state implementation defines it, in two limbs.
 pub const MAX_MONEY: u64 = 21_000_000 * 100_000_000;
 pub const MAX_MONEY_LO: u64 = MAX_MONEY & ((1 << LIMB_BITS) - 1);
@@ -304,7 +316,8 @@ pub const MAX_MONEY_HI: u64 = MAX_MONEY >> LIMB_BITS;
 /// takes.
 pub const HIGH_BITS: usize = 21;
 
-const RANGED: [(usize, usize); 8] = [
+/// The values the arithmetic rests on, in the order their bits arrive.
+const RANGED: [(usize, usize); 13] = [
     (TOTAL, LIMB_BITS as usize),
     (SENDER_NEW, LIMB_BITS as usize),
     (RECIPIENT_NEW, LIMB_BITS as usize),
@@ -320,6 +333,14 @@ const RANGED: [(usize, usize); 8] = [
     // and publish a total the batch never took.
     (FEES_NEW, LIMB_BITS as usize),
     (FEES_NEW + 1, HIGH_BITS),
+    // What the sender has left. Negative if it paid more than it had.
+    (SENDER_NEW + 1, HIGH_BITS),
+    // The transfer's own fields. A negative amount would pay the sender out of
+    // the recipient's balance.
+    (AMOUNT, LIMB_BITS as usize),
+    (AMOUNT + 1, HIGH_BITS),
+    (FEE, LIMB_BITS as usize),
+    (FEE + 1, HIGH_BITS),
 ];
 
 /// Where each range-checked value's bits start, and how many bits in all.
@@ -500,6 +521,7 @@ pub enum Region {
     Update { sender: bool, offset: usize },
     KeyPath { level: usize },
     Signature { offset: usize },
+    Fold,
     /// Past the last transfer.
     Padding,
 }
@@ -518,8 +540,10 @@ pub fn region(row: usize, transfers: usize) -> Region {
         Region::Update { sender: false, offset: within - RECIPIENT_BASE }
     } else if within < KEY_PATH_BASE {
         Region::Signature { offset: within - SIGNATURE_BASE }
-    } else {
+    } else if within < FOLD_ROW {
         Region::KeyPath { level: within - KEY_PATH_BASE }
+    } else {
+        Region::Fold
     }
 }
 
@@ -535,7 +559,7 @@ impl BaseAir<F> for TransferAir {
 
     fn main_next_row_columns(&self) -> Vec<usize> {
         (TXD..=RACC)
-            .chain(ROOT..ROOT + DIGEST)
+            .chain(ROOT..ROOT + 2 * DIGEST)
             .chain(OLD..OLD + 2 * DIGEST)
             .chain(SIB..SIB + DIGEST)
             .chain([BIT, IDX])
@@ -620,10 +644,10 @@ impl BaseAir<F> for TransferAir {
         Some(RowMajorMatrix::new(values, PREPROCESSED_COLS))
     }
 
-    /// The old state root, the new one, then the fees the batch took, in two
-    /// limbs.
+    /// The old state root, the new one, the fees the batch took, in two limbs,
+    /// and the digest over its transfers.
     fn num_public_values(&self) -> usize {
-        2 * DIGEST + LIMBS
+        3 * DIGEST + LIMBS
     }
 
     fn max_constraint_degree(&self) -> Option<usize> {
@@ -641,7 +665,8 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
         let mark = Marks::<AB::Expr>::read(&pre.iter().map(|&v| v.into()).collect::<Vec<_>>());
         let public: Vec<AB::Expr> = builder.public_values().iter().map(|&v| v.into()).collect();
         let (old_root, rest) = public.split_at(DIGEST);
-        let (new_root, total_fees) = rest.split_at(DIGEST);
+        let (new_root, rest) = rest.split_at(DIGEST);
+        let (total_fees, list) = rest.split_at(LIMBS);
 
         let at = |row: &[AB::Var], col: usize, i: usize| -> AB::Expr { row[col + i].into() };
         let out = |row: &[AB::Var], i: usize| -> AB::Expr { row[output() + i].into() };
@@ -669,9 +694,7 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
 
         // --- the transaction digest -------------------------------------------
         //
-        // Seven fields in one block. L1 recomputes this from the data it was
-        // handed, so the fields are bound to what was published and L1 is the
-        // one that bounds them; the circuit only has to agree.
+        // Seven fields in one block, which is what the sender signs.
         {
             let gate = mark.digest.clone();
             let fields = [SENDER_ID, RECIPIENT_ID, AMOUNT, AMOUNT + 1, FEE, FEE + 1, NONCE];
@@ -693,10 +716,8 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
                     * (at(&local, TOTAL, 0) - at(&local, AMOUNT, 0) - at(&local, FEE, 0)
                         + carry.clone() * scale.clone()),
             );
-            // No carry out of the top limb. A balance is at most MAX_MONEY,
-            // which the recipient's bound below now proves rather than
-            // assumes, so a high limb is under 2^21 and this cannot reach a
-            // scale.
+            // No carry out of the top limb: both high limbs are range-checked
+            // to twenty-one bits, so this stays under 2^22.
             builder.assert_zero(
                 gate * (at(&local, TOTAL, 1) - at(&local, AMOUNT, 1) - at(&local, FEE, 1) - carry),
             );
@@ -814,6 +835,13 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
         let claimed = mark.sender_region.clone() * at(&local, SENDER_ID, 0)
             + (AB::Expr::ONE - mark.sender_region.clone()) * at(&local, RECIPIENT_ID, 0);
         builder.assert_zero(mark.path_first.clone() * (at(&local, IDX, 0) - claimed));
+        // Thirty bits consume the whole of it. Otherwise the field has a
+        // remainder for every account, and the transfer could name one and
+        // move another.
+        builder.assert_zero(
+            (mark.sender_new_last.clone() + mark.recipient_new_last.clone())
+                * (at(&local, IDX, 0) - bit.clone()),
+        );
 
         // Three roots across two updates: the sender's old is the public one,
         // its new is the recipient's old, and the recipient's new is the public
@@ -984,6 +1012,22 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
                 mark.sender_arith.clone()
                     * (at(&local, AUTH_ROOT, i) - at(&local, INPUTS, COUNTER + 1 + i)),
             );
+        }
+
+        // --- the list of transfers ------------------------------------------------
+        {
+            let gate = mark.transfer_last.clone();
+            for i in 0..DIGEST {
+                builder.assert_zero(gate.clone() * (at(&local, INPUTS, i) - at(&local, LIST, i)));
+            }
+            for (i, col) in LISTED.iter().enumerate() {
+                builder.assert_zero(
+                    gate.clone() * (at(&local, INPUTS + DIGEST, i) - at(&local, *col, 0)),
+                );
+            }
+            for i in LISTED.len()..DIGEST {
+                builder.assert_zero(gate.clone() * at(&local, INPUTS + DIGEST, i));
+            }
         }
 
         // --- the fees -------------------------------------------------------------
@@ -1207,6 +1251,14 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
             );
             t.assert_zero(advance_fees.clone() * (at(&next, FEES, i) - at(&local, FEES_NEW, i)));
         }
+        // So does the list, which an empty slot does not join.
+        for i in 0..DIGEST {
+            t.assert_zero(
+                at(&next, LIST, i)
+                    - at(&local, LIST, i)
+                    - advance_fees.clone() * (out(&local, i) - at(&local, LIST, i)),
+            );
+        }
 
         // A slot is live or not as a whole, and the live ones come first.
         let next_live: AB::Expr = next[LIVE].into();
@@ -1231,13 +1283,14 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
             .fold(AB::Expr::ZERO, |acc, m| acc + m.clone());
         t.assert_zero(at(&next, RACC, 0) - (AB::Expr::ONE - closing) * accumulated);
 
-        // The batch's ends. Root and fee total are held through the empty slots
+        // The batch's ends. Root, fee total and list are held through the empty slots
         // and the padding, so the last row has what the last live transfer
         // reached, whichever slot that was.
         {
             let mut last = builder.when_last_row();
             for i in 0..DIGEST {
                 last.assert_zero(at(&local, ROOT, i) - new_root[i].clone());
+                last.assert_zero(at(&local, LIST, i) - list[i].clone());
             }
             for i in 0..LIMBS {
                 last.assert_zero(at(&local, FEES, i) - total_fees[i].clone());
@@ -1252,8 +1305,49 @@ impl<AB: AirBuilder<F = F>> Air<AB> for TransferAir {
         }
         for i in 0..DIGEST {
             first.assert_zero(at(&local, ROOT, i) - old_root[i].clone());
+            first.assert_zero(at(&local, LIST, i));
         }
     }
+}
+
+/// The columns a transfer adds to the list, in order.
+const LISTED: [usize; 6] = [SENDER_ID, RECIPIENT_ID, AMOUNT, AMOUNT + 1, FEE, FEE + 1];
+
+/// One entry of the list of transfers L1 reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub sender: u32,
+    pub recipient: u32,
+    pub amount: u64,
+    pub fee: u64,
+}
+
+impl From<&Transfer> for Entry {
+    fn from(tx: &Transfer) -> Self {
+        Self { sender: tx.sender_id, recipient: tx.recipient_id, amount: tx.amount, fee: tx.fee }
+    }
+}
+
+/// The digest L1 computes from the list. The caller has checked that accounts
+/// are under 2^30 and amounts and fees under 2^60, or two lists could share a
+/// digest.
+pub fn list_digest(h: &Hasher, list: &[Entry]) -> Digest {
+    list.iter().fold([F::ZERO; DIGEST_ELEMS], |acc, e| {
+        let mut chunk = [F::ZERO; DIGEST_ELEMS];
+        chunk[0] = F::from_u32(e.sender);
+        chunk[1] = F::from_u32(e.recipient);
+        for i in 0..LIMBS {
+            chunk[2 + i] = F::from_u64(limb(e.amount, i));
+            chunk[2 + LIMBS + i] = F::from_u64(limb(e.fee, i));
+        }
+        h.compress(acc, chunk)
+    })
+}
+
+/// The public values of a batch.
+pub fn public_values(old_root: Digest, new_root: Digest, fees: u64, list: Digest) -> Vec<F> {
+    let fees: [F; LIMBS] = core::array::from_fn(|i| F::from_u64(limb(fees, i)));
+    [&old_root[..], &new_root, &fees, &list].concat()
 }
 
 /// Everything one transfer's trace needs, read from the tree as it stands
@@ -1415,6 +1509,7 @@ pub fn generate_trace_at(batch: &[Witness], height: usize) -> RowMajorMatrix<F> 
     let mut racc = F::ZERO;
     // The fees the transfers before the current one took.
     let mut fees = 0u64;
+    let mut list = [F::ZERO; DIGEST];
     // The root each transfer starts from: the first one's, then whatever the
     // transfer before it reached.
     let mut root = batch[0].old_root;
@@ -1475,6 +1570,7 @@ pub fn generate_trace_at(batch: &[Witness], height: usize) -> RowMajorMatrix<F> 
                 cells[FEES + i] = F::from_u64(limb(fees, i));
             }
             cells[ROOT..ROOT + DIGEST].copy_from_slice(&root);
+            cells[LIST..LIST + DIGEST].copy_from_slice(&list);
             cells[LIVE] = F::from_bool(r != Region::Padding && transfer < live);
             cells[OLD..OLD + DIGEST].copy_from_slice(&side_value[0]);
             cells[NEW..NEW + DIGEST].copy_from_slice(&side_value[1]);
@@ -1659,6 +1755,14 @@ pub fn generate_trace_at(batch: &[Witness], height: usize) -> RowMajorMatrix<F> 
                 state[DIGEST..].copy_from_slice(&right);
                 state
             }
+            Region::Fold => {
+                let mut state = [F::ZERO; WIDTH];
+                state[..DIGEST].copy_from_slice(&list);
+                for (i, col) in LISTED.iter().enumerate() {
+                    state[DIGEST + i] = carried[*col];
+                }
+                state
+            }
             Region::Padding => [F::ZERO; WIDTH],
         };
 
@@ -1694,6 +1798,7 @@ pub fn generate_trace_at(batch: &[Witness], height: usize) -> RowMajorMatrix<F> 
                 }
             }
             Region::KeyPath { .. } => key_acc = produced,
+            Region::Fold if transfer < live => list = produced,
             _ => {}
         }
         side_value[which] = produced;
@@ -1731,14 +1836,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_transfer_is_six_hundred_and_sixty_one_rows() {
+    fn a_transfer_is_six_hundred_and_sixty_two_rows() {
         assert_eq!(UPDATE_ROWS, 64);
         assert_eq!(SENDER_BASE, 1);
         assert_eq!(RECIPIENT_BASE, 65);
         assert_eq!(SIGNATURE_BASE, 129);
         assert_eq!(SIGNATURE_ROWS, 512);
         assert_eq!(KEY_PATH_BASE, 641);
-        assert_eq!(ROWS_PER_TRANSFER, 661);
+        assert_eq!(FOLD_ROW, 661);
+        assert_eq!(ROWS_PER_TRANSFER, 662);
     }
 
     /// The signature's last row and the key path's first have to be adjacent,
@@ -1781,8 +1887,9 @@ mod tests {
     fn the_range_bits_fit() {
         // Three derived values at thirty bits, the recipient's high limb at
         // twenty-one, both limbs of what is left of the supply, and both of
-        // the running fee total.
-        assert_eq!(RANGE_BITS, 3 * 30 + 21 + 30 + 21 + 30 + 21);
+        // the running fee total. Then the sender's high limb, the amount and
+        // the fee.
+        assert_eq!(RANGE_BITS, 7 * 30 + 6 * 21);
         assert!(SENDER_BASE + RANGE_BITS <= ROWS_PER_TRANSFER);
     }
 
@@ -1816,7 +1923,7 @@ mod tests {
         for row in 0..ROWS_PER_TRANSFER {
             seen[row] += match region(row, 1) {
                 Region::Digest | Region::Update { .. } | Region::KeyPath { .. }
-                | Region::Signature { .. } => 1,
+                | Region::Signature { .. } | Region::Fold => 1,
                 Region::Padding => 0,
             };
         }

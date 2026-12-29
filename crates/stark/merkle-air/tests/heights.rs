@@ -12,6 +12,7 @@ use p3_mersenne_31::Mersenne31 as F;
 use p3_uni_stark::{prove_with_preprocessed, setup_preprocessed, verify_with_preprocessed};
 use qbtc_l2_merkle_air::config::{Fri, config};
 use qbtc_l2_merkle_air::transfer::{
+    Entry, list_digest, public_values,
     LIVE, PATH_LEVELS, ROWS_PER_TRANSFER, TransferAir, WIDTH_COLS, Witness, generate_trace,
     generate_trace_at, prepare,
 };
@@ -56,12 +57,9 @@ fn batch(n: u32) -> (Vec<Witness>, [F; 8], [F; 8]) {
 }
 
 fn public(old_root: [F; 8], new_root: [F; 8], batch: &[Witness]) -> Vec<F> {
-    let fees: u64 = batch.iter().map(|w| w.tx.fee).sum();
-    let mut out = old_root.to_vec();
-    out.extend_from_slice(&new_root);
-    out.push(F::from_u64(fees & ((1 << 30) - 1)));
-    out.push(F::from_u64(fees >> 30));
-    out
+    let fees = batch.iter().map(|w| w.tx.fee).sum();
+    let list: Vec<Entry> = batch.iter().map(|w| Entry::from(&w.tx)).collect();
+    public_values(old_root, new_root, fees, list_digest(&Hasher::new(), &list))
 }
 
 /// Two and three transfers share a 2,048-row trace, which has room for three.
@@ -193,6 +191,8 @@ fn live_slots_come_first() {
     let mut pv = old_root.to_vec();
     pv.extend_from_slice(&trace.values[last + root_col..last + root_col + 8]);
     pv.extend_from_slice(&trace.values[last + fees_col..last + fees_col + 2]);
+    let list_col = qbtc_l2_merkle_air::transfer::LIST;
+    pv.extend_from_slice(&trace.values[last + list_col..last + list_col + 8]);
     assert!(rejected(trace, 2_048, pv), "a dead slot came before a live one");
 }
 
@@ -207,5 +207,6 @@ fn the_first_slot_is_live() {
     pv[8..16].copy_from_slice(&old_root);
     pv[16] = F::ZERO;
     pv[17] = F::ZERO;
+    pv[18..].fill(F::ZERO);
     assert!(rejected(trace, 1_024, pv), "a batch with no live slot passed");
 }

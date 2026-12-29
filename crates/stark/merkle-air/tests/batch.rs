@@ -14,6 +14,7 @@ use qbtc_l2_merkle_air::batch::{
     prove_transfers, verify_batch,
 };
 use qbtc_l2_merkle_air::multi::{self, Record};
+use qbtc_l2_merkle_air::transfer::Entry;
 use qbtc_l2_merkle_air::update::{
     self, Delta, Kind, PATH_LEVELS, Update, UpdateAir, create_public_values,
     live_exit_public_values,
@@ -126,18 +127,96 @@ fn the_chain_cannot_be_cut_reordered_or_redirected() {
     assert_eq!(verify_batch(committed, end, &PAYOUTS, &moved).unwrap_err(), Reject::Broken(0));
 }
 
-/// The fee total goes into the proof as two limbs. A total whose upper limb is
-/// larger by the field's order gives the same public values.
+/// What a batch publishes is enough to follow the state, with nothing from the
+/// sequencer besides.
 #[test]
-fn a_fee_total_that_aliases_in_the_field_is_refused() {
+fn anyone_can_rebuild_the_state_from_the_records() {
+    let mut w = world();
+    let mut copy = world().tree;
+    for seg in honest(&mut w) {
+        let mut change = |index, f: &dyn Fn(&mut Account)| {
+            let mut account = copy.account(index);
+            f(&mut account);
+            copy.set(&w.h, index, account);
+        };
+        match &seg.step {
+            Step::Updates { kind, records, .. } => {
+                for r in records {
+                    change(r.index, &|a| match kind {
+                        multi::Kind::Deposit => a.balance += r.amount,
+                        multi::Kind::Opening => {
+                            let (l2_auth_root, l1_owner_pkh) = r.opened.unwrap();
+                            *a = Account { balance: r.amount, leaf_counter: 0, l2_auth_root, l1_owner_pkh };
+                        }
+                        multi::Kind::LiveExit => {
+                            a.balance -= r.amount;
+                            a.leaf_counter += 1;
+                        }
+                    });
+                }
+            }
+            Step::Transfers { list, .. } => {
+                for e in list {
+                    change(e.sender, &|a| {
+                        a.balance -= e.amount + e.fee;
+                        a.leaf_counter += 1;
+                    });
+                    change(e.recipient, &|a| a.balance += e.amount);
+                }
+            }
+        }
+        assert_eq!(copy.root(), seg.new_root);
+    }
+    assert_eq!(copy.root(), w.tree.root());
+}
+
+/// The list L1 reads is the list that was proven. Without that a sequencer
+/// could publish anything, and nobody else could rebuild the state.
+#[test]
+fn the_published_transfers_are_the_proven_ones() {
     let mut w = world();
     let old = w.tree.root();
-    let t = Transfer { sender_id: A, recipient_id: B, amount: 10, fee: 50, nonce: 0 };
-    let mut seg = prove_transfers(&mut w.tree, &w.h, &[(&w.sk_a, t)], &PAYOUTS);
+    let t = |nonce, amount| Transfer { sender_id: A, recipient_id: B, amount, fee: 50, nonce };
+    let mut seg = prove_transfers(&mut w.tree, &w.h, &[(&w.sk_a, t(0, 10)), (&w.sk_a, t(1, 20))], &PAYOUTS);
     let new = w.tree.root();
-    let Step::Transfers { total_fees, .. } = &mut seg.step else { unreachable!() };
-    *total_fees += ((1u64 << 31) - 1) << 30;
-    assert_eq!(verify_batch(old, new, &PAYOUTS, &[seg]), Err(Reject::Fees(0)));
+    let Step::Transfers { list: honest, .. } = &seg.step else { unreachable!() };
+    let honest = honest.clone();
+    let mut check = |change: &dyn Fn(&mut Vec<Entry>)| {
+        let mut changed = honest.clone();
+        change(&mut changed);
+        let Step::Transfers { list, .. } = &mut seg.step else { unreachable!() };
+        *list = changed;
+        verify_batch(old, new, &PAYOUTS, std::slice::from_ref(&seg)).map(|s| s.fees)
+    };
+    assert_eq!(check(&|_| {}), Ok(100));
+    let changes: [&dyn Fn(&mut Vec<Entry>); 7] = [
+        &|l| l[0].sender = C,
+        &|l| l[0].recipient = C,
+        &|l| l[1].amount += 1,
+        &|l| { l[0].fee += 1; l[1].fee -= 1 },
+        &|l| l.swap(0, 1),
+        &|l| { l[1].fee = 100; l.remove(0); },
+        &|l| { l.pop(); },
+    ];
+    for (n, change) in changes.iter().enumerate() {
+        assert_eq!(check(*change), Err(Reject::Proof(0)), "change {n}");
+    }
+    // Entries that would mean something else in the field, and lists of a
+    // wrong length, are refused before they are hashed.
+    let p = (1u64 << 31) - 1;
+    let changes: [&dyn Fn(&mut Vec<Entry>); 6] = [
+        &|l| l[0].sender += p as u32,
+        &|l| l[0].recipient += p as u32,
+        &|l| l[0].amount += p << 30,
+        &|l| l[0].fee += p << 30,
+        &|l| l.clear(),
+        &|l| *l = vec![l[0]; 100],
+    ];
+    for (n, change) in changes.iter().enumerate() {
+        assert_eq!(check(*change), Err(Reject::Record(0)), "change {n}");
+    }
+    let most = check(&|l| { l[0].fee = 2_100_000_000_000_000; l[1].fee = 1 });
+    assert_eq!(most, Err(Reject::Overflow));
 }
 
 #[test]

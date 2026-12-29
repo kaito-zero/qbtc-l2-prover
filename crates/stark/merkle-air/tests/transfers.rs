@@ -15,7 +15,7 @@ use qbtc_l2_merkle_air::transfer::{
     ACTIVE, AUTH_ROOT, DIGITS_PER_ELEMENT, NONCE, PATH_LEVELS, ROWS_PER_TRANSFER,
     ROWS_PER_CHAIN, SENDER_BORROW, SENDER_NEW, SIGNATURE_BASE, SIGNATURE_ROWS,
     SLOTS_PER_ELEMENT, SPARE_ELEMENTS, STEPS, TOTAL, TransferAir, WIDTH_COLS, Witness,
-    FEES, FEES_NEW, MAX_MONEY, SENDER_BASE, generate_trace, prepare, tweak,
+    FEES, FEES_NEW, MAX_MONEY, SENDER_BASE, Entry, generate_trace, list_digest, prepare, public_values, tweak,
 };
 use qbtc_l2_state::hash::Hasher;
 use qbtc_l2_state::keytree::Signer;
@@ -66,15 +66,14 @@ fn fixture() -> (Hasher, StateTree, Vec<Witness>, [F; 8], [F; 8]) {
     (h, tree, vec![witness], old_root, new_root)
 }
 
-/// The public values a batch of these witnesses carries: the two roots, then
-/// the fees the batch took.
+/// The public values a batch of these witnesses carries.
 fn public_for(old_root: [F; 8], new_root: [F; 8], batch: &[Witness]) -> Vec<F> {
-    let fees: u64 = batch.iter().map(|w| w.tx.fee).sum();
-    let mut out = old_root.to_vec();
-    out.extend_from_slice(&new_root);
-    out.push(F::from_u64(fees & ((1 << 30) - 1)));
-    out.push(F::from_u64(fees >> 30));
-    out
+    public_with(old_root, new_root, batch, batch.iter().map(|w| w.tx.fee).sum())
+}
+
+fn public_with(old_root: [F; 8], new_root: [F; 8], batch: &[Witness], fees: u64) -> Vec<F> {
+    let list: Vec<Entry> = batch.iter().map(|w| Entry::from(&w.tx)).collect();
+    public_values(old_root, new_root, fees, list_digest(&Hasher::new(), &list))
 }
 
 #[test]
@@ -645,10 +644,7 @@ fn assert_fees_refused(claim: impl Fn(u64) -> u64) {
     let air = TransferAir::new(batch.len());
     let honest: u64 = batch.iter().map(|w| w.tx.fee).sum();
     let claimed = claim(honest);
-    let mut pv = old_root.to_vec();
-    pv.extend_from_slice(&new_root);
-    pv.push(F::from_u64(claimed & ((1 << 30) - 1)));
-    pv.push(F::from_u64(claimed >> 30));
+    let pv = public_with(old_root, new_root, &batch, claimed);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let result = std::panic::catch_unwind(move || check_constraints(&air, &trace, &pv));

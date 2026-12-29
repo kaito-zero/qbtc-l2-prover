@@ -973,7 +973,7 @@ The recipient's balance is the only one a transfer can grow, so it is the only
 one that can pass MAX_MONEY. The sender's can only fall, and the total it pays
 is bounded above by what the sender had; so if the state starts within the
 supply, checking the recipient keeps it there, and that induction is the whole
-argument. The state implementation refuses an over-supply balance at
+argument. (The bound on the total was assumed and not enforced: see section 33.) The state implementation refuses an over-supply balance at
 `StateTree::set`, and until this was in the circuit a batch could prove a
 transition the state would then refuse to apply.
 
@@ -1997,12 +1997,54 @@ fee total, and nothing about who was paid.
    to an unopened index passes `verify_batch`, and the opening of that index
    after it does not verify.
 
-One change closes both: the transfer circuit folds sender, recipient, amount and
-fee of every transfer into a digest and publishes it, the way section 28 does for
-updates. L1 reads the list from the data field, computes the digest, and checks
-that every recipient is below the next unused index. Everything else a tree is
-built from is already on L1. The transfer keys change with the circuit, so this
-has to happen before activation.
+Section 33 closes both.
+
+## 33. Three holes in the transfer circuit
+
+The two above, and a worse pair found while closing them. In all cases the
+whole forgery was built first and passed every constraint. `tests/forgeries.rs`
+keeps them.
+
+1. A sender could pay more than it had. Section 19 says the total a sender pays
+   is bounded by what it had, and nothing enforced that. The low limb of its new
+   balance was range-checked and the high limb was not, so an account with 1,000
+   satoshis could pay 7 * 2^30: its own balance became a large field element, and
+   the recipient held real, withdrawable money. The amount and the fee were left
+   for L1 to bound, and L1 never saw them. A negative amount would have debited a
+   recipient who signed nothing.
+2. A transfer could name one account and debit another. The sender's path
+   consumed thirty bits of the index and did not check that nothing was left,
+   and in the field something always can be. The recipient's path was safe only
+   because the row after it happens to hold a zero in that column. The exit
+   circuit and the multi-slot update circuit both have the check.
+3. Nothing about the transfers was published (section 32).
+
+What changed:
+
+- Both limbs of the sender's new balance, the amount and the fee are
+  range-checked, 123 more bits in rows that were already there.
+- Both paths check that their last bit is all that is left of the index.
+- A last row, the 662nd, folds sender, recipient, amount and fee into a digest
+  over the batch, which is a public value. A step of transfers now carries the
+  list, 24 bytes an entry, and `verify_batch` computes the digest and the fee
+  total from it. The nonce is not in it, because the sender's counter gives it.
+- On L1 a transfer whose sender or recipient is not below the next unused index
+  is refused, and the envelope's data field has to be empty. What a batch
+  publishes is in its payload, where the proofs hold it. A test rebuilds the
+  state from those records alone and reaches the same root after every step.
+
+| | before | after |
+|---|---:|---:|
+| rows a transfer | 661 | 662 |
+| main trace columns | 383 | 391 |
+| proof, 1 transfer | 94,161 bytes | 100,026 bytes |
+| proof, 24 transfers | 138,882 bytes | 136,394 bytes |
+| proving, 24 transfers | 3.5 s | 3.4 s |
+
+Proof sizes vary by a few thousand bytes from one witness to the next. The
+largest batches lose a little: 98 transfers instead of 99 at 2^16 and 1,583
+instead of 1,586 at 2^20. The eleven transfer keys in `keys.bin` are new and the
+other 41 are unchanged.
 
 ## What is still missing
 

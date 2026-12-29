@@ -313,6 +313,13 @@ batch rather than costing a third account update per transfer; the circuit
 carries a running total and exposes it as two public values, and the state
 model was changed to match.
 
+The version above had three holes, found later and closed in one change: a
+sender could pay more than it had, a transfer could name one account and debit
+another, and nothing said who was paid. A transfer now also publishes itself
+into a list that L1 checks, on a 662nd row, and all of its amounts are
+range-checked. Section 33 of `docs/design-notes.md` has the forgeries. The
+measurements below are from before that; the cost barely moved.
+
 Constraining all that cost fourteen columns out of 382 and no rows at all: the
 512 signature rows and the 123 extra range bits fitted in the 661 the circuit
 already spent (`results/authorisation-cost.txt`). The throughput below is

@@ -1,9 +1,7 @@
 //! Prove a batch of transfers and report what it cost.
 //!
-//! The signature regions are laid out but not yet constrained, so this is the
-//! cost of the state transition plus the rows authorisation will fill, not the
-//! cost of a finished transfer proof. The row count is final; the constraint
-//! count is not.
+//! This is the whole transfer: the state transition, the signatures, the fees
+//! and the published list.
 
 use std::time::Instant;
 
@@ -13,15 +11,16 @@ use p3_mersenne_31::Mersenne31 as F;
 use p3_uni_stark::{prove_with_preprocessed, setup_preprocessed, verify_with_preprocessed};
 use qbtc_l2_merkle_air::config::{Fri, config};
 use qbtc_l2_merkle_air::transfer::{
-    PATH_LEVELS, ROWS_PER_TRANSFER, TransferAir, WIDTH_COLS, generate_trace, prepare,
+    Entry, PATH_LEVELS, ROWS_PER_TRANSFER, TransferAir, WIDTH_COLS, generate_trace, list_digest,
+    prepare, public_values,
 };
 use qbtc_l2_state::hash::Hasher;
 use qbtc_l2_state::keytree::Signer;
 use qbtc_l2_state::wots::Wots;
 use qbtc_l2_state::state::{Account, StateTree, Transfer};
 
-/// Bytes a transfer costs L1 as data, from the throughput model.
-const L1_BYTES_PER_TRANSFER: usize = 30;
+/// Bytes a transfer costs L1 as data: one entry of the list.
+const L1_BYTES_PER_TRANSFER: usize = 24;
 
 /// Block space a batch can use.
 const USABLE_BLOCK_BYTES: usize = 4_430_000;
@@ -89,13 +88,9 @@ fn main() {
     let new_root = tree.root();
 
     let trace = generate_trace(&batch);
-    // The two roots, then the fees the batch took, which is what L1 checks
-    // against the fees the posted transactions add up to.
     let fees: u64 = batch.iter().map(|w| w.tx.fee).sum();
-    let mut public = old_root.to_vec();
-    public.extend_from_slice(&new_root);
-    public.push(F::from_u64(fees & ((1 << 30) - 1)));
-    public.push(F::from_u64(fees >> 30));
+    let list: Vec<Entry> = batch.iter().map(|w| Entry::from(&w.tx)).collect();
+    let public = public_values(old_root, new_root, fees, list_digest(&h, &list));
 
     let air = TransferAir::new(transfers);
     let cfg = config(Fri {
