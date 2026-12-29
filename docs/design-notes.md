@@ -2115,9 +2115,25 @@ Times on two cores, from the RPC call to the answer: 1 ms for a deposit, 15 to
 other nodes had the transaction after 0.15 to 0.4 s, or about 2.2 s when the
 first request came too early and the relay's retry fetched it.
 
-What it does not cover: nodes that are far apart or hostile, large batches (the
-largest transfer height needs about 67 GB to prove), and mixed versions, since
-the L2 rules are a hard fork.
+Two more runs on the same network:
+
+- Large batches. 100 deposits reached every node in 2.6 s and went into one
+  block. One batch opened 100 accounts and made 48 transfers: 13.6 s to prove,
+  295 KB, 44 ms to accept. After a freeze all 100 accounts left in one exit:
+  0.9 s to prove, 119 KB, 21 ms to accept.
+- A hostile node that skips every proof check. It relayed a batch that gives the
+  pool to a stranger, and both honest nodes refused it and banned the peer. It
+  came back under a new identity and mined the batch into a block. The honest
+  node that fetched the block refused it, the other never got it, and both stayed
+  on their chain and went on.
+
+The code is the `l2-testnet` branch of kaito-zero/quantum-btc: the L1 patch plus
+the settings of the test network, which must not go to the main network. A fresh
+clone of it builds with `--locked` and passes the run above.
+
+What it does not cover: nodes that are far apart, a hostile majority of peers or
+hash rate, batches at the largest heights (2^20 needs about 67 GB to prove), and
+mixed versions, since the L2 rules are a hard fork.
 
 ## What is still missing
 
